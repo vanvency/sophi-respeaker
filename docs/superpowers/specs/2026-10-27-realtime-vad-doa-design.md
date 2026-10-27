@@ -35,6 +35,11 @@ the direction-estimation source. Trace events will state when a chunk is
 skipped because VAD found no speech. This makes it possible to distinguish
 audio capture, VAD, direction, and ASR issues in the dashboard.
 
+The dashboard's latest-ASR area will display the multipart audio body size,
+queue wait, model request latency, end-to-end latency, and real-time factor.
+The same body size and timing fields are included in both successful and
+failed ASR request events.
+
 ## Failure handling
 
 If VAD cannot initialize, capture continues with direction marked uncertain;
