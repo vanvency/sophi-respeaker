@@ -10,8 +10,8 @@ class LiveAudioSnapshotTests(unittest.TestCase):
     def test_reports_six_normalized_levels_and_direction(self):
         frames = array("i")
         for _ in range(40):
-            frames.extend([10_000_000, 20_000_000, 400_000_000, 30_000_000,
-                           10_000_000, 20_000_000, 0, 0])
+            frames.extend([0, 0, 10_000_000, 20_000_000, 400_000_000, 30_000_000,
+                           10_000_000, 20_000_000])
 
         phase = {"available": True, "degree": 120, "label": "SE", "confidence": 0.8,
                  "uncertain": False, "source": "gcc_phat"}
@@ -34,7 +34,7 @@ class LiveAudioSnapshotTests(unittest.TestCase):
         """Static channel imbalance without VAD speech must not point the ring."""
         frames = array("i")
         for _ in range(40):
-            frames.extend([2_400_000, 2_200_000, 2_000_000, 1_800_000, 8_000, 8_000, 0, 0])
+            frames.extend([0, 0, 2_400_000, 2_200_000, 2_000_000, 1_800_000, 8_000, 8_000])
 
         vad = type("Silence", (), {"analyse": lambda *_: {"speech_active": False, "speech_frames": 0}})()
         with patch.object(app, "speech_activity", vad):

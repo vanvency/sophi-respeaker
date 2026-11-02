@@ -12,7 +12,7 @@ def synthetic_array(delays):
         signal.append(value - 1_073_741_824)
     frames = array("i")
     for index in range(len(signal)):
-        frames.extend([signal[max(0, index - delay)] for delay in delays] + [0, 0])
+        frames.extend([0, 0] + [signal[max(0, index - delay)] for delay in delays])
     return frames.tobytes()
 
 

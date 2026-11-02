@@ -8,6 +8,7 @@ INPUT_RATE = 48_000
 INPUT_CHANNELS = 8
 OUTPUT_RATE = 16_000
 MIC_CHANNELS = 6
+MIC_START_CHANNEL = 2
 VAD_FRAME_BYTES = 640  # 20 ms, mono 16-bit PCM at 16 kHz
 
 
@@ -15,7 +16,7 @@ def mono_s16le_16khz(raw_s32):
     """Downmix the six microphone channels and resample S32_LE to 16 kHz S16_LE."""
     samples = array("i")
     samples.frombytes(raw_s32)
-    mixed = array("i", (sum(samples[offset:offset + MIC_CHANNELS]) // MIC_CHANNELS
+    mixed = array("i", (sum(samples[offset + MIC_START_CHANNEL:offset + INPUT_CHANNELS]) // MIC_CHANNELS
                         for offset in range(0, len(samples), INPUT_CHANNELS)))
     mono16 = audioop.lin2lin(mixed.tobytes(), 4, 2)
     return audioop.ratecv(mono16, 2, 1, INPUT_RATE, OUTPUT_RATE, None)[0]

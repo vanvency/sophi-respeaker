@@ -6,12 +6,19 @@ from speech_analysis import SpeechActivity, mono_s16le_16khz
 
 class SpeechAnalysisTests(unittest.TestCase):
     def test_mono_converter_downmixes_six_s32_channels_to_16khz_s16(self):
-        frames = array("i", [1_000_000, 1_000_000, 1_000_000, 1_000_000,
-                             1_000_000, 1_000_000, 0, 0] * 480)
+        frames = array("i", [0, 0, 1_000_000, 1_000_000,
+                             1_000_000, 1_000_000, 1_000_000, 1_000_000] * 480)
 
         pcm = mono_s16le_16khz(frames.tobytes())
 
         self.assertEqual(len(pcm), 320)
+
+    def test_converter_ignores_the_two_non_microphone_channels(self):
+        frames = array("i", [1_000_000, 1_000_000, 0, 0, 0, 0, 0, 0] * 480)
+
+        pcm = mono_s16le_16khz(frames.tobytes())
+
+        self.assertEqual(pcm, bytes(len(pcm)))
 
     def test_silence_has_no_active_vad_frames(self):
         detector = SpeechActivity(mode=2, hangover_windows=0)

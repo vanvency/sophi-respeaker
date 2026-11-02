@@ -7,6 +7,7 @@ import numpy as np
 SAMPLE_RATE = 48_000
 CHANNELS = 8
 MICROPHONES = 6
+MIC_START_CHANNEL = 2
 MAX_DELAY_SAMPLES = 12
 DIRECTION_OFFSET_DEGREES = float(os.environ.get("DIRECTION_OFFSET_DEGREES", "0"))
 LABELS = ("N", "NE", "SE", "S", "SW", "NW")
@@ -38,7 +39,7 @@ def estimate_phase_direction(raw_s32, channels=CHANNELS):
     frame_count = len(samples) // channels
     if frame_count < 64:
         raise ValueError("direction estimate requires at least 64 audio frames")
-    microphones = samples[:frame_count * channels].reshape(frame_count, channels)[:, :MICROPHONES]
+    microphones = samples[:frame_count * channels].reshape(frame_count, channels)[:, MIC_START_CHANNEL:MIC_START_CHANNEL + MICROPHONES]
     microphones = microphones.astype(np.float64)
     microphones -= microphones.mean(axis=0)
     reference = microphones[:, 0]

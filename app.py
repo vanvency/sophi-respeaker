@@ -24,6 +24,8 @@ CHUNK_SECONDS = int(os.environ.get("CHUNK_SECONDS", "5"))
 DEVICE = "hw:CARD=seeed8micvoicec,DEV=0"
 SAMPLE_RATE = 48000
 CHANNELS = 8
+MIC_START_CHANNEL = 2
+MIC_CHANNELS = 6
 SAMPLE_WIDTH = 4
 LIVE_WINDOW_SECONDS = 0.10
 
@@ -68,8 +70,8 @@ def live_audio_snapshot(pcm, channels=8):
     samples = array("i")
     samples.frombytes(pcm)
     energies = []
-    for channel in range(6):
-        values = samples[channel::channels]
+    for channel in range(MIC_CHANNELS):
+        values = samples[MIC_START_CHANNEL + channel::channels]
         energies.append(math.sqrt(sum(value * value for value in values) / len(values)) if values else 0.0)
     peak = max(energies)
     levels = [round(value / peak, 3) if peak else 0.0 for value in energies]
@@ -119,8 +121,8 @@ def wav_direction(wav_path):
         samples.frombytes(input_wav.readframes(input_wav.getnframes()))
     stride = channels * 64
     energies = []
-    for channel in range(6):
-        values = samples[channel::stride]
+    for channel in range(MIC_CHANNELS):
+        values = samples[MIC_START_CHANNEL + channel::stride]
         if not values:
             raise ValueError("captured WAV has no audio samples")
         energies.append(math.sqrt(sum(value * value for value in values) / len(values)))
@@ -245,7 +247,7 @@ def make_asr_audio(raw_wav):
 
 def asr_audio_filter():
     """Mix the six microphones, retain speech frequencies, and suppress stationary noise."""
-    return ("pan=mono|c0=0.1667*c0+0.1667*c1+0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5,"
+    return ("pan=mono|c0=0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5+0.1667*c6+0.1667*c7,"
             "highpass=f=90,lowpass=f=7600,afftdn=nr=18:nf=-45:tn=1:tr=1,"
             "dynaudnorm=f=150:g=7:p=0.95")
 
