@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template
+from direction_processing import estimate_phase_direction
 from respeaker_io import ReSpeakerIO
+from speech_analysis import SpeechActivity
 
 ROOT = Path(__file__).resolve().parent
 RECORDINGS = ROOT / "recordings"
@@ -24,19 +26,18 @@ SAMPLE_RATE = 48000
 CHANNELS = 8
 SAMPLE_WIDTH = 4
 LIVE_WINDOW_SECONDS = 0.10
-PCM_FULL_SCALE = 2 ** 31
-DIRECTION_MIN_DBFS = float(os.environ.get("DIRECTION_MIN_DBFS", "-50"))
-DIRECTION_MIN_RMS = PCM_FULL_SCALE * (10 ** (DIRECTION_MIN_DBFS / 20))
 
 app = Flask(__name__)
 state = {"running": False, "lines": [], "error": None,
          "asr": {"endpoint": ASR_URL, "queue": 0, "in_flight": None,
                  "completed": 0, "failed": 0, "last": None},
          "direction": {"available": False, "label": "WAITING", "degree": 0,
-                       "confidence": 0.0, "source": "energy_estimate", "uncertain": True},
+                       "confidence": 0.0, "source": "gcc_phat", "uncertain": True,
+                       "speech_active": False, "speech_frames": 0},
          "live": {"updated": None, "levels": [0.0] * 6,
                   "direction": {"available": False, "label": "WAITING", "degree": 0,
-                                "confidence": 0.0, "source": "energy_estimate", "uncertain": True}},
+                                "confidence": 0.0, "source": "gcc_phat", "uncertain": True,
+                                "speech_active": False, "speech_frames": 0}},
          "events": []}
 lock = threading.Lock()
 io = None
@@ -44,6 +45,7 @@ asr_queue = queue.Queue()
 prepare_queue = queue.Queue()
 capture_process = None
 capture_process_lock = threading.Lock()
+speech_activity = SpeechActivity()
 
 DIRECTION_LABELS = ("N", "NE", "SE", "S", "SW", "NW")
 
@@ -61,22 +63,8 @@ def estimate_direction(energies):
             "source": "energy_estimate"}
 
 
-def direction_with_sound_gate(energies):
-    """Mark sub-speech-floor input as directionally unknown, regardless of channel bias."""
-    direction = estimate_direction(energies)
-    peak = max(energies)
-    level_dbfs = 20 * math.log10(peak / PCM_FULL_SCALE) if peak else float("-inf")
-    direction["level_dbfs"] = round(level_dbfs, 1) if peak else None
-    if peak < DIRECTION_MIN_RMS:
-        direction["uncertain"] = True
-        direction["reason"] = "silence"
-    else:
-        direction["reason"] = "ambiguous" if direction["uncertain"] else "directional"
-    return direction
-
-
 def live_audio_snapshot(pcm, channels=8):
-    """Calculate six normalized levels and a direction from raw S32_LE PCM."""
+    """Calculate six levels, VAD state, and a phase direction from raw S32_LE PCM."""
     samples = array("i")
     samples.frombytes(pcm)
     energies = []
@@ -84,8 +72,15 @@ def live_audio_snapshot(pcm, channels=8):
         values = samples[channel::channels]
         energies.append(math.sqrt(sum(value * value for value in values) / len(values)) if values else 0.0)
     peak = max(energies)
-    direction = direction_with_sound_gate(energies)
     levels = [round(value / peak, 3) if peak else 0.0 for value in energies]
+    activity = speech_activity.analyse(pcm)
+    if activity["speech_active"]:
+        direction = estimate_phase_direction(pcm, channels)
+        direction["reason"] = "speech_direction" if not direction["uncertain"] else "ambiguous"
+    else:
+        direction = {"available": True, "degree": 0, "label": "WAITING", "confidence": 0.0,
+                     "uncertain": True, "source": "gcc_phat", "reason": "no_speech"}
+    direction.update(activity)
     direction["levels"] = levels
     return {"levels": levels, "direction": direction}
 
@@ -129,7 +124,7 @@ def wav_direction(wav_path):
         if not values:
             raise ValueError("captured WAV has no audio samples")
         energies.append(math.sqrt(sum(value * value for value in values) / len(values)))
-    direction = direction_with_sound_gate(energies)
+    direction = estimate_phase_direction(samples.tobytes(), channels)
     direction["levels"] = [round(value / max(energies), 3) if max(energies) else 0 for value in energies]
     return direction
 
@@ -157,39 +152,53 @@ def transcribe(wav):
     result = subprocess.run(command, text=True, capture_output=True, timeout=120, check=True)
     return json.loads(result.stdout).get("text", "").strip()
 
+
+def asr_report(file_name, request_bytes, queue_wait_s, pipeline_started, latency_s, status):
+    """Build the browser-visible metrics for one ASR request."""
+    return {"file": file_name, "status": status, "finished": utcnow(),
+            "request_bytes": request_bytes, "queue_wait_s": round(queue_wait_s, 3),
+            "latency_s": latency_s, "audio_s": CHUNK_SECONDS,
+            "rtf": round(latency_s / CHUNK_SECONDS, 3),
+            "end_to_end_s": round(time.monotonic() - pipeline_started, 3)}
+
+
 def asr_worker():
     """Consume prepared clips without ever blocking the microphone loop."""
     while True:
-        raw_wav, asr_wav, queued_at, pipeline_started, direction = asr_queue.get()
+        raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction = asr_queue.get()
         clip = raw_wav.name
         started = time.monotonic()
+        queue_wait_s = started - queued_at
         with lock:
             state["asr"]["queue"] = asr_queue.qsize()
-            state["asr"]["in_flight"] = {"file": clip, "started": utcnow()}
-        event(clip, "asr_request", "started", queue_wait_s=round(started-queued_at, 3), endpoint=ASR_URL)
+            state["asr"]["in_flight"] = {"file": clip, "started": utcnow(), "request_bytes": request_bytes}
+        event(clip, "asr_request", "started", queue_wait_s=round(queue_wait_s, 3),
+              request_bytes=request_bytes, endpoint=ASR_URL)
         try:
             io.transcribing()
             text = transcribe(asr_wav)
             elapsed = round(time.monotonic() - started, 3)
-            report = {"file": raw_wav.name, "status": "ok", "finished": utcnow(),
-                      "latency_s": elapsed, "audio_s": CHUNK_SECONDS,
-                      "rtf": round(elapsed / CHUNK_SECONDS, 3),
-                      "end_to_end_s": round(time.monotonic() - pipeline_started, 3), "text": text}
+            report = asr_report(raw_wav.name, request_bytes, queue_wait_s, pipeline_started, elapsed, "ok")
+            report["text"] = text
             with lock:
                 state["asr"]["completed"] += 1
                 state["asr"]["last"] = report
                 if text:
                     state["lines"].append({"time": report["finished"], "text": text,
                                            "file": raw_wav.name, "direction": direction})
-            event(clip, "asr_request", "ok", latency_s=elapsed, rtf=report["rtf"],
-                  end_to_end_s=report["end_to_end_s"], chars=len(text))
+            event(clip, "asr_request", "ok", request_bytes=request_bytes, latency_s=elapsed,
+                  rtf=report["rtf"], end_to_end_s=report["end_to_end_s"], chars=len(text))
         except Exception as exc:
+            elapsed = round(time.monotonic() - started, 3)
+            report = asr_report(raw_wav.name, request_bytes, queue_wait_s, pipeline_started, elapsed, "failed")
+            report["error"] = str(exc)
             with lock:
                 state["asr"]["failed"] += 1
                 state["error"] = str(exc)
-                state["asr"]["last"] = {"file": raw_wav.name, "status": "failed", "finished": utcnow(), "error": str(exc)}
+                state["asr"]["last"] = report
             io.error()
-            event(clip, "asr_request", "failed", end_to_end_s=round(time.monotonic() - pipeline_started, 3), error=str(exc))
+            event(clip, "asr_request", "failed", request_bytes=request_bytes, latency_s=elapsed,
+                  end_to_end_s=report["end_to_end_s"], error=str(exc))
         finally:
             with lock:
                 state["asr"]["in_flight"] = None
@@ -200,15 +209,19 @@ def asr_worker():
 def prepare_worker():
     """Convert complete PCM windows while the capture stream continues uninterrupted."""
     while True:
-        raw_wav, pipeline_started, direction = prepare_queue.get()
+        raw_wav, pipeline_started, direction, speech_windows = prepare_queue.get()
         clip = raw_wav.name
         try:
+            if not speech_windows:
+                event(clip, "asr_skip", "no_speech", speech_windows=0)
+                continue
             convert_started = time.monotonic()
             event(clip, "audio_prepare", "started", target="mono/16kHz/s16")
             asr_wav = make_asr_audio(raw_wav)
-            event(clip, "audio_prepare", "ok", duration_s=round(time.monotonic()-convert_started, 3), bytes=asr_wav.stat().st_size)
+            request_bytes = asr_wav.stat().st_size
+            event(clip, "audio_prepare", "ok", duration_s=round(time.monotonic()-convert_started, 3), request_bytes=request_bytes)
             queued_at = time.monotonic()
-            asr_queue.put((raw_wav, asr_wav, queued_at, pipeline_started, direction))
+            asr_queue.put((raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction))
             with lock:
                 state["asr"]["queue"] = asr_queue.qsize()
             event(clip, "asr_queue", "queued", depth=asr_queue.qsize())
@@ -252,6 +265,7 @@ def capture_loop():
     live_bytes = int(SAMPLE_RATE * frame_bytes * LIVE_WINDOW_SECONDS)
     read_bytes = int(SAMPLE_RATE * frame_bytes * 0.10)
     pending, live_pcm = bytearray(), bytearray()
+    speech_windows = 0
     capture_started = time.monotonic()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     clip = f"chunk-{stamp}.wav"
@@ -282,6 +296,7 @@ def capture_loop():
                 with lock:
                     state["live"] = {"updated": utcnow(), **snapshot}
                     state["direction"] = direction
+                speech_windows += int(direction["speech_active"])
                 show_direction(direction)
             while len(pending) >= chunk_bytes:
                 chunk = bytes(pending[:chunk_bytes])
@@ -292,7 +307,8 @@ def capture_loop():
                     direction = state["live"]["direction"]
                 event(clip, "capture", "ok", duration_s=round(time.monotonic()-capture_started, 3),
                       bytes=wav.stat().st_size, direction=direction)
-                prepare_queue.put((wav, capture_started, direction))
+                prepare_queue.put((wav, capture_started, direction, speech_windows))
+                speech_windows = 0
                 capture_started = time.monotonic()
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 clip = f"chunk-{stamp}.wav"
