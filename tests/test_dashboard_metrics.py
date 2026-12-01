@@ -4,12 +4,10 @@ from pathlib import Path
 
 class DashboardMetricTests(unittest.TestCase):
     def test_dashboard_displays_request_body_and_latency_fields(self):
-        html = Path("templates/index.html").read_text()
+        javascript = Path("static/console.js").read_text()
+        for field in ("request_bytes", "latency_s", "tail_to_final_s", "tail_to_preview_s", "queue_wait_s"):
+            self.assertIn(field, javascript)
 
-        self.assertIn('id="requestBytes"', html)
-        self.assertIn("asr.last?.request_bytes", html)
-        self.assertIn("asr.last?.latency_s", html)
-        self.assertIn("speech_frames", html)
 
 
 if __name__ == "__main__":

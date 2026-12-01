@@ -43,7 +43,7 @@ class TranscriptionSegmentTests(unittest.TestCase):
         self.assertEqual(trim_overlap('Please send the revised budget.', 'The revised budget to finance.'), 'to finance.')
         self.assertEqual(trim_overlap('好。', '好，继续。'), '好，继续。')
 
-    def test_final_text_is_stored_and_overlapping_continuation_is_joined(self):
+    def test_final_text_keeps_separate_rows_and_removes_exact_overlap(self):
         from unittest.mock import patch
         import app
 
@@ -53,6 +53,5 @@ class TranscriptionSegmentTests(unittest.TestCase):
         with patch.object(app, 'state', state):
             app.record_transcript('明天安排开会。', {'file': 'one.wav', 'finished': 'now'}, {}, first)
             app.record_transcript('安排开会，然后吃饭。', {'file': 'two.wav', 'finished': 'later'}, {}, second)
-        self.assertEqual(len(state['lines']), 1)
-        self.assertEqual(state['lines'][0]['text'], '明天安排开会。然后吃饭。')
-        self.assertEqual(state['lines'][0]['segments'], [first, second])
+        self.assertEqual([line['text'] for line in state['lines']], ['明天安排开会。', '然后吃饭。'])
+        self.assertEqual([line['segments'] for line in state['lines']], [[first], [second]])

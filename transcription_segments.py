@@ -12,8 +12,8 @@ TAIL = 25
 SOFT_LIMIT = 750
 HARD_LIMIT = 1000
 OVERLAP = 100
-PREVIEW_MIN_FRAMES = 100
-PREVIEW_INTERVAL_FRAMES = 75
+PREVIEW_MIN_FRAMES = 50
+PREVIEW_INTERVAL_FRAMES = 60
 
 
 @dataclass(frozen=True)
@@ -67,7 +67,7 @@ class SpeechSegmenter:
         return Segment(start, end, self.overlap, b''.join(self.frames[:end - start]))
 
     def preview(self, after):
-        if (self.silence_run or len(self.frames) - self.overlap < PREVIEW_MIN_FRAMES
+        if (self.silence_run >= TAIL or len(self.frames) - self.overlap < PREVIEW_MIN_FRAMES
                 or self.position - after < PREVIEW_INTERVAL_FRAMES):
             return None
         return self._segment(self.position)

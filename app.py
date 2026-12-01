@@ -12,17 +12,21 @@ import threading
 import time
 import wave
 from array import array
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template
 from direction_processing import estimate_phase_direction
-from respeaker_io import ReSpeakerIO
+from respeaker_io import ReSpeakerIO, direction_colors
+from recording_storage import RecordingArchive
 from speech_analysis import SpeechActivity
 from transcription_segments import FRAME_MS, SpeechSegmenter, trim_overlap
 
 ROOT = Path(__file__).resolve().parent
 RECORDINGS = ROOT / "recordings"
+ARCHIVE = RecordingArchive(RECORDINGS / "rolling", max(0, int(os.environ.get("RECORDING_MAX_BYTES", 2 * 1024**3))))
+SPOOL = RECORDINGS / "spool"
 ASR_URL = os.environ.get("ASR_URL", "http://172.17.120.11:32184/v1/audio/transcriptions")
 CHUNK_SECONDS = int(os.environ.get("CHUNK_SECONDS", "5"))
 DEVICE = os.environ.get("RESPEAKER_DEVICE", "hw:CARD=seeed8micvoicec,DEV=0")
@@ -34,7 +38,7 @@ SAMPLE_WIDTH = 4
 ASR_SEGMENT_MODE = os.environ.get("ASR_SEGMENT_MODE", "vad")
 ASR_PREVIEW_ENABLED = os.environ.get("ASR_PREVIEW", "1") == "1" and ASR_SEGMENT_MODE == "vad"
 PREVIEW_CONVERSION_TIMEOUT = 0.8
-PREVIEW_REQUEST_TIMEOUT = 1.5
+PREVIEW_REQUEST_TIMEOUT = 4.0
 VAD_FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 VAD_RAW_BYTES = VAD_FRAME_SAMPLES * CHANNELS * SAMPLE_WIDTH
 LIVE_WINDOW_SECONDS = 0.10
@@ -53,7 +57,8 @@ state = {"running": False, "lines": [], "preview": None, "error": None,
                   "direction": {"available": False, "label": "WAITING", "degree": 0,
                                 "confidence": 0.0, "source": "gcc_phat", "uncertain": True,
                                 "speech_active": False, "speech_frames": 0}},
-         "events": []}
+         "events": [], "storage": ARCHIVE.status(), "preview_metrics": {}}
+volume_history = deque(maxlen=600)
 lock = threading.Lock()
 io = None
 asr_queue = queue.Queue(maxsize=8)
@@ -101,7 +106,8 @@ def live_audio_snapshot(pcm, channels=8):
     direction["levels"] = levels
     dbfs = 20.0 * math.log10(max(1.0, peak) / PCM_FULL_SCALE)
     led_level = (dbfs - LED_QUIET_DBFS) / (LED_LOUD_DBFS - LED_QUIET_DBFS)
-    return {"levels": levels, "direction": direction, "led_level": min(1.0, max(0.0, led_level))}
+    return {"levels": levels, "direction": direction, "dbfs": round(dbfs, 1),
+            "led_level": min(1.0, max(0.0, led_level))}
 
 
 def pulse_capture_sources(source_list):
@@ -180,17 +186,13 @@ def record_transcript(text, report, direction, segment):
         return
     last = state["lines"][-1] if state["lines"] else None
     if last and segment and segment["overlap_samples"]:
-        previous = last["segments"][-1] if last.get("segments") else None
+        previous = last["segments"][-1] if last["segments"] else None
         if (previous and previous["session"] == segment["session"]
                 and previous["end_sample"] == segment["start_sample"] + segment["overlap_samples"]):
-            suffix = trim_overlap(last["text"], text)
-            if suffix:
-                separator = " " if last["text"][-1:].isascii() or suffix[0].isascii() else ""
-                last["text"] += separator + suffix
-            last["segments"].append(segment)
-            return
+            text = trim_overlap(previous.get("raw_text", last["text"]), text)
     state["lines"].append({"time": report["finished"], "text": text, "file": report["file"],
                            "direction": direction, "segments": [segment] if segment else []})
+    del state["lines"][:-100]
 
 
 def defer_asr(clip, stage, segment):
@@ -201,11 +203,11 @@ def defer_asr(clip, stage, segment):
     event(clip, stage, "deferred", reason="queue_full", segment=segment)
 
 
-def offer_preview(segment_id, revision, pcm):
+def offer_preview(segment_id, revision, pcm, stream_started=None):
     global pending_preview, preview_revision
     with lock:
         if state["running"]:
-            pending_preview = (segment_id, revision, pcm)
+            pending_preview = (segment_id, revision, pcm, stream_started)
             preview_revision = (segment_id, revision)
 
 
@@ -223,18 +225,28 @@ def clear_preview_result(segment_id):
         state["preview"] = None
 
 
-def publish_preview(segment_id, revision, text):
+def publish_preview(segment_id, revision, text, latency=None, tail_delay=None):
     if not any(character.isalnum() for character in text):
         return
     with lock:
-        if state["running"] and preview_revision == (segment_id, revision):
+        if (state["running"] and preview_revision and preview_revision[0] == segment_id
+                and preview_revision[1] >= revision
+                and (not state["preview"] or state["preview"]["id"] != segment_id
+                     or state["preview"]["revision"] < revision)):
+            if latency is not None:
+                metrics = state["preview_metrics"]
+                metrics["latency_s"] = latency
+                metrics["tail_delay_s"] = tail_delay
+                metrics["published"] = metrics.get("published", 0) + 1
             state["preview"] = {"id": segment_id, "revision": revision, "text": text}
+            return True
+    return False
 
 
 def take_preview():
     global pending_preview
     with lock:
-        if not state["running"] or prepare_queue.unfinished_tasks or not asr_queue.empty():
+        if not state["running"] or prepare_queue.unfinished_tasks or asr_queue.unfinished_tasks:
             return None
         job, pending_preview = pending_preview, None
         return job
@@ -244,32 +256,38 @@ def process_preview():
     job = take_preview()
     if job is None:
         return
-    segment_id, revision, pcm = job
+    segment_id, revision, pcm, stream_started = job
+    started = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix="sophi-preview-") as directory:
             raw = Path(directory) / "draft.wav"
             write_pcm_wav(raw, pcm)
             wav = make_asr_audio(raw, timeout=PREVIEW_CONVERSION_TIMEOUT)
             with lock:
-                if (preview_revision != (segment_id, revision) or not state["running"]
-                        or prepare_queue.unfinished_tasks or not asr_queue.empty()):
+                if (not preview_revision or preview_revision[0] != segment_id or not state["running"]
+                        or prepare_queue.unfinished_tasks or asr_queue.unfinished_tasks):
                     return
             text = transcribe(wav, timeout=PREVIEW_REQUEST_TIMEOUT)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        event(segment_id, "asr_preview", "failed", error=str(exc), latency_s=round(time.monotonic()-started, 3))
         return
-    publish_preview(segment_id, revision, text)
+    finished = time.monotonic()
+    latency = round(finished - started, 3)
+    tail_delay = round(finished - stream_started - revision * FRAME_MS / 1000, 3) if stream_started else None
+    if publish_preview(segment_id, revision, text, latency, tail_delay):
+        event(segment_id, "asr_preview", "ok", chars=len(text), latency_s=latency, tail_to_preview_s=tail_delay)
+
+
+def preview_worker():
+    while True:
+        process_preview()
+        time.sleep(0.08)
 
 
 def asr_worker():
     """Consume prepared clips without ever blocking the microphone loop."""
     while True:
-        try:
-            job = asr_queue.get(timeout=0.1)
-        except queue.Empty:
-            if ASR_PREVIEW_ENABLED:
-                process_preview()
-            continue
-        raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction, audio_s, segment = job
+        raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction, audio_s, segment = asr_queue.get()
         clip = raw_wav.name
         started = time.monotonic()
         queue_wait_s = started - queued_at
@@ -313,6 +331,7 @@ def asr_worker():
             with lock:
                 state["asr"]["in_flight"] = None
                 state["asr"]["queue"] = asr_queue.qsize()
+            clear_spool(raw_wav)
             asr_queue.task_done()
 
 
@@ -321,6 +340,7 @@ def prepare_worker():
     while True:
         raw_wav, pipeline_started, direction, speech_windows, audio_s, segment = prepare_queue.get()
         clip = raw_wav.name
+        queued = False
         try:
             if not speech_windows:
                 event(clip, "asr_skip", "no_speech", speech_windows=0)
@@ -334,6 +354,7 @@ def prepare_worker():
             try:
                 asr_queue.put_nowait((raw_wav, asr_wav, request_bytes, queued_at, pipeline_started,
                                       direction, audio_s, segment))
+                queued = True
             except queue.Full:
                 defer_asr(clip, "asr_queue", segment)
                 continue
@@ -347,6 +368,8 @@ def prepare_worker():
                     clear_preview_result(segment["id"])
             event(clip, "audio_prepare", "failed", error=str(exc))
         finally:
+            if not queued:
+                clear_spool(raw_wav)
             prepare_queue.task_done()
 
 def make_asr_audio(raw_wav, timeout=30):
@@ -366,6 +389,31 @@ def asr_audio_filter():
             "highpass=f=90,lowpass=f=7600,afftdn=nr=4:nf=-80:tn=0:tr=0:gs=3,"
             "dynaudnorm=f=150:g=7:p=0.95")
 
+def clear_spool(wav):
+    try:
+        wav.unlink(missing_ok=True)
+        wav.with_name(wav.stem + "-asr.wav").unlink(missing_ok=True)
+    except OSError as exc:
+        event(wav.name, "storage", "failed", error=str(exc))
+
+
+def archive_chunk(clip, pcm):
+    try:
+        if ARCHIVE.reserve(len(pcm) + 44):
+            path = ARCHIVE.directory / clip
+            try:
+                write_pcm_wav(path, pcm)
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
+            ARCHIVE.add(path)
+    except OSError as exc:
+        event(clip, "storage", "failed", error=str(exc))
+    finally:
+        with lock:
+            state["storage"] = ARCHIVE.status()
+
+
 def write_pcm_wav(wav_path, pcm):
     with wave.open(str(wav_path), "wb") as output_wav:
         output_wav.setnchannels(CHANNELS)
@@ -378,6 +426,7 @@ def queue_audio(wav, started, direction, speech_windows, audio_s, segment=None):
     try:
         prepare_queue.put_nowait((wav, started, direction, speech_windows, audio_s, segment))
     except queue.Full:
+        clear_spool(wav)
         defer_asr(wav.name, "prepare_queue", segment)
 
 
@@ -388,14 +437,15 @@ def speech_segment_id(session, start):
 def submit_segment(segment, session, started, direction):
     invalidate_preview(clear=False)
     segment_id = speech_segment_id(session, segment.start)
-    wav = RECORDINGS / "speech" / f"{segment_id}.wav"
-    metadata = {"id": segment_id, "session": session, "file": str(wav.relative_to(RECORDINGS)),
+    wav = SPOOL / f"{segment_id}.wav"
+    metadata = {"id": segment_id, "session": session, "file": wav.name,
                 "start_sample": segment.start * VAD_FRAME_SAMPLES, "end_sample": segment.end * VAD_FRAME_SAMPLES,
                 "overlap_samples": segment.overlap * VAD_FRAME_SAMPLES}
     try:
         wav.parent.mkdir(parents=True, exist_ok=True)
         write_pcm_wav(wav, segment.pcm)
     except OSError as exc:
+        clear_spool(wav)
         with lock:
             clear_preview_result(segment_id)
         event(wav.name, "speech_segment", "failed", segment=metadata, error=str(exc))
@@ -421,6 +471,7 @@ def capture_loop():
     last_preview_end = 0
     led_level = 0.0
     capture_started = stream_started = time.monotonic()
+    next_meter = 0.0
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     clip = f"chunk-{stamp}.wav"
     event(clip, "capture", "started", device=DEVICE, channels=CHANNELS, sample_rate=SAMPLE_RATE)
@@ -455,7 +506,12 @@ def capture_loop():
                 led_level = 0.0 if uncertain else 0.5 * (led_level + target_level)
                 with lock:
                     if state["running"]:
-                        state["live"] = {"updated": utcnow(), **snapshot}
+                        now = time.time()
+                        if now >= next_meter:
+                            volume_history.append([round(now, 3), snapshot["dbfs"]])
+                            next_meter = now + 0.09
+                        state["live"] = {"updated": utcnow(), **snapshot,
+                                         "leds": direction_colors(direction["degree"], uncertain, led_level)}
                         state["direction"] = direction
                         io.direction(direction["degree"], uncertain, led_level)
                 speech_windows += int(direction["speech_active"])
@@ -472,17 +528,18 @@ def capture_loop():
                             submit_segment(segment, session, stream_started, direction)
                     if ASR_PREVIEW_ENABLED and (draft := segmenter.preview(last_preview_end)):
                         last_preview_end = draft.end
-                        offer_preview(speech_segment_id(session, draft.start), draft.end, draft.pcm)
+                        offer_preview(speech_segment_id(session, draft.start), draft.end, draft.pcm, stream_started)
             while len(pending) >= chunk_bytes:
                 chunk = bytes(pending[:chunk_bytes])
                 del pending[:chunk_bytes]
-                wav = RECORDINGS / clip
-                write_pcm_wav(wav, chunk)
+                archive_chunk(clip, chunk)
                 with lock:
                     direction = state["live"]["direction"]
                 event(clip, "capture", "ok", duration_s=round(time.monotonic()-capture_started, 3),
-                      bytes=wav.stat().st_size, direction=direction)
-                if not segmenter:
+                      bytes=len(chunk), direction=direction)
+                if not segmenter and speech_windows:
+                    wav = SPOOL / clip
+                    write_pcm_wav(wav, chunk)
                     queue_audio(wav, capture_started, direction, speech_windows, CHUNK_SECONDS)
                 speech_windows = 0
                 capture_started = time.monotonic()
@@ -506,10 +563,7 @@ def capture_loop():
                 # Retain the final partial archive window for locating the tail segment.
                 length = len(pending) // frame_bytes * frame_bytes
                 if length:
-                    try:
-                        write_pcm_wav(RECORDINGS / clip, pending[:length])
-                    except OSError as exc:
-                        event(clip, "capture", "failed", error=str(exc))
+                    archive_chunk(clip, pending[:length])
             if process:
                 if process.poll() is None:
                     process.terminate()
@@ -531,6 +585,9 @@ def start_listening():
         if capture_thread is not None:
             return False
         io.recording()
+        state["live"] = {"updated": None, "levels": [0.0] * MIC_CHANNELS,
+                         "direction": {"degree": 0, "uncertain": True, "speech_active": False},
+                         "leds": direction_colors(0, True)}
         state["running"], state["error"] = True, None
         capture_thread = threading.Thread(target=capture_loop, daemon=True)
         capture_thread.start()
@@ -552,12 +609,14 @@ def toggle_from_button():
 
 @app.route("/", methods=["GET"])
 def index():
-    return render_template("index.html", chunk_seconds=CHUNK_SECONDS)
+    return render_template("index.html")
 
 @app.route("/api/state", methods=["GET"])
 def get_state():
     with lock:
-        return jsonify(state)
+        cutoff = time.time() - 60
+        return jsonify({**state, "volume": [p for p in volume_history if p[0] >= cutoff],
+                        "server_time": time.time(), "prepare_depth": prepare_queue.qsize()})
 
 @app.route("/api/start", methods=["POST"])
 def start():
@@ -570,9 +629,17 @@ def stop():
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
+    SPOOL.mkdir(parents=True, exist_ok=True)
+    for pattern in ("speech-*.wav", "chunk-*.wav"):
+        for leftover in SPOOL.glob(pattern):
+            leftover.unlink()
+    ARCHIVE.open()
+    state["storage"] = ARCHIVE.status()
     io = ReSpeakerIO(toggle_from_button)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
     io.standby()
     threading.Thread(target=prepare_worker, daemon=True, name="audio-prepare-worker").start()
     threading.Thread(target=asr_worker, daemon=True, name="asr-worker").start()
+    if ASR_PREVIEW_ENABLED:
+        threading.Thread(target=preview_worker, daemon=True, name="audio-preview-worker").start()
     app.run(host="0.0.0.0", port=8080, threaded=True)
