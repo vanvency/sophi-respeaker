@@ -29,12 +29,13 @@ class SpeechActivity:
         self._hangover = 0
         self._hangover_windows = hangover_windows
 
-    def analyse(self, raw_s32):
+    def classify_frames(self, raw_s32):
         pcm = mono_s16le_16khz(raw_s32)
-        speech_frames = sum(
-            self._vad.is_speech(pcm[offset:offset + VAD_FRAME_BYTES], OUTPUT_RATE)
-            for offset in range(0, len(pcm) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES)
-        )
+        return [self._vad.is_speech(pcm[offset:offset + VAD_FRAME_BYTES], OUTPUT_RATE)
+                for offset in range(0, len(pcm) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES)]
+
+    def analyse(self, raw_s32):
+        speech_frames = sum(self.classify_frames(raw_s32))
         if speech_frames:
             self._hangover = self._hangover_windows
             speech_active = True

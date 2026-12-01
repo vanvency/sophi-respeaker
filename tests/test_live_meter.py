@@ -24,6 +24,16 @@ class LiveAudioSnapshotTests(unittest.TestCase):
         self.assertEqual(snapshot["direction"]["degree"], 120)
         self.assertFalse(snapshot["direction"]["uncertain"])
 
+    def test_led_level_uses_absolute_volume(self):
+        quiet = array("i", [0, 0, 2_000_000, 0, 0, 0, 0, 0]) * 40
+        loud = array("i", [0, 0, 20_000_000, 0, 0, 0, 0, 0]) * 40
+
+        quiet_snapshot = live_audio_snapshot(quiet.tobytes())
+        loud_snapshot = live_audio_snapshot(loud.tobytes())
+
+        self.assertEqual(quiet_snapshot["levels"], loud_snapshot["levels"])
+        self.assertGreater(loud_snapshot["led_level"], quiet_snapshot["led_level"])
+
     def test_silence_is_uncertain(self):
         snapshot = live_audio_snapshot(bytes(8 * 4 * 20))
 
