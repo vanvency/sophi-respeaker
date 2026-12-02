@@ -1,1 +1,2 @@
+opencc==1.4.2
 webrtcvad==2.0.10

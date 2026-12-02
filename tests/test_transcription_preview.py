@@ -5,6 +5,13 @@ import app
 from transcription_segments import SpeechSegmenter
 
 
+class TranscriptionTextTests(unittest.TestCase):
+    @patch("app.subprocess.run")
+    def test_asr_response_normalizes_chinese_and_keeps_mixed_text(self, run):
+        run.return_value.stdout = '{"text": "  歡迎使用語音辨識，請確認錄音正常。 ReSpeaker 6  "}'
+        self.assertEqual(app.transcribe("sample.wav"), "欢迎使用语音辨识，请确认录音正常。 ReSpeaker 6")
+
+
 class PreviewTests(unittest.TestCase):
     def setUp(self):
         self.runtime = {'running': True, 'preview': None}

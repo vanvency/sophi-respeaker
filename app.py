@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from flask import Flask, Response, jsonify, render_template
+from opencc import OpenCC
 from direction_processing import estimate_phase_direction
 from respeaker_io import ReSpeakerIO, direction_colors
 from recording_storage import RecordingArchive
@@ -30,6 +31,7 @@ RECORDINGS = ROOT / "recordings"
 ARCHIVE = RecordingArchive(RECORDINGS / "rolling", max(0, int(os.environ.get("RECORDING_MAX_BYTES", 2 * 1024**3))))
 SPOOL = RECORDINGS / "spool"
 ASR_URL = os.environ.get("ASR_URL", "http://172.17.120.11:32184/v1/audio/transcriptions")
+SIMPLIFIED_CHINESE = OpenCC("t2s.json")
 CHUNK_SECONDS = int(os.environ.get("CHUNK_SECONDS", "5"))
 DEVICE = os.environ.get("RESPEAKER_DEVICE", "hw:CARD=seeed8micvoicec,DEV=0")
 SAMPLE_RATE = 48000
@@ -169,11 +171,13 @@ def event(clip, stage, status="ok", **details):
         state["events"] = state["events"][-100:]
     return entry
 
+
 def transcribe(wav, timeout=120):
     command = ["curl", "--noproxy", "*", "--fail", "--silent", "--show-error",
                ASR_URL, "-F", f"file=@{wav}", "-F", "model=atom"]
     result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=True)
-    return json.loads(result.stdout).get("text", "").strip()
+    text = json.loads(result.stdout).get("text", "").strip()
+    return SIMPLIFIED_CHINESE.convert(text)
 
 
 def asr_report(file_name, request_bytes, queue_wait_s, pipeline_started, latency_s, status, audio_s=CHUNK_SECONDS):
