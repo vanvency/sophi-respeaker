@@ -96,3 +96,28 @@ def trim_overlap(previous, current):
         if sum(map(len, prefix)) >= 4 and left[-count:] == prefix:
             return current[right[count - 1].end():].lstrip(' ,，。.!！?？:：;；、')
     return current
+
+
+def trim_repetitive_tail(text):
+    """Keep one copy of a long, exactly repeated phrase at the end of an ASR result."""
+    matches = list(TOKENS.finditer(text))
+    tokens = [match[0].casefold() for match in matches]
+    count = len(tokens)
+    if count < 24:
+        return text
+    for period in range(1, min(12, count // 8) + 1):
+        earliest = None
+        # Some decoders hit their output limit partway through the last copy.
+        for remainder in range(period):
+            end = count - remainder
+            unit = tokens[end - period:end]
+            if remainder and tokens[end:] != unit[:remainder]:
+                continue
+            start = end - period
+            while start >= period and tokens[start - period:start] == unit:
+                start -= period
+            if end - start >= max(24, 8 * period) and (earliest is None or start < earliest):
+                earliest = start
+        if earliest is not None:
+            return text[:matches[earliest + period].start()].rstrip()
+    return text

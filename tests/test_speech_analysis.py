@@ -21,6 +21,14 @@ class SpeechAnalysisTests(unittest.TestCase):
 
         self.assertEqual(pcm, bytes(len(pcm)))
 
+    def test_mono_converter_preserves_signed_peaks_and_rounds_negative_mixes_down(self):
+        for mics, expected in (([2**31 - 1] * 6, 32767), ([-2**31] * 6, -32768),
+                               ([-1, 0, 0, 0, 0, 0], -1)):
+            with self.subTest(mics=mics):
+                frames = array("i", [0, 0, *mics]) * 960
+                pcm = mono_s16le_16khz(frames.tobytes())
+                self.assertEqual(array("h", pcm).tolist(), [expected] * 320)
+
     def test_gain_for_detection_boosts_quiet_samples_without_wrapping_loud_samples(self):
         detector = SpeechActivity(quiet_rms=155)
         detector._quiet_vad = Mock()

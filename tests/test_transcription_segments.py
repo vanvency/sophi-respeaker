@@ -4,6 +4,20 @@ from transcription_segments import END_SILENCE, SpeechSegmenter, trim_overlap
 
 
 class TranscriptionSegmentTests(unittest.TestCase):
+    def test_tail_filter_preserves_short_repeats_and_speech_after_them(self):
+        from transcription_segments import trim_repetitive_tail
+
+        short = "对，对，对，这项继续。"
+        repeated = "名字，" * 40 + "下一项继续。"
+        self.assertEqual(trim_repetitive_tail(short), short)
+        self.assertEqual(trim_repetitive_tail(repeated), repeated)
+
+    def test_tail_filter_removes_long_exact_repeat_with_partial_last_copy(self):
+        from transcription_segments import trim_repetitive_tail
+
+        self.assertEqual(trim_repetitive_tail("例如，" + "名字 " * 60 + "名"), "例如，名字")
+        self.assertEqual(trim_repetitive_tail("接下来。 " + "Keep going. " * 20), "接下来。 Keep going.")
+
     def setUp(self):
         self.segmenter = SpeechSegmenter(1)
 

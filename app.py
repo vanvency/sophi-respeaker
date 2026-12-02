@@ -27,7 +27,7 @@ from direction_processing import DirectionTracker, estimate_phase_direction
 from respeaker_io import ReSpeakerIO, direction_colors
 from recording_storage import RecordingArchive
 from speech_analysis import SpeechActivity
-from transcription_segments import FRAME_MS, SpeechSegmenter, trim_overlap
+from transcription_segments import FRAME_MS, SpeechSegmenter, trim_overlap, trim_repetitive_tail
 
 ROOT = Path(__file__).resolve().parent
 RECORDINGS = ROOT / "recordings"
@@ -211,7 +211,7 @@ def transcribe(wav, timeout=120):
     result = subprocess.run([*command, "--", ASR_URL], input=headers, text=True,
                             capture_output=True, timeout=timeout, check=True)
     text = json.loads(result.stdout).get("text", "").strip()
-    return SIMPLIFIED_CHINESE.convert(text)
+    return trim_repetitive_tail(SIMPLIFIED_CHINESE.convert(text))
 
 
 def asr_report(file_name, request_bytes, queue_wait_s, pipeline_started, latency_s, status, audio_s=CHUNK_SECONDS):

@@ -1,7 +1,6 @@
 """Small, real-time speech activity detector for the ReSpeaker raw stream."""
 import audioop
-from array import array
-
+import numpy as np
 import webrtcvad
 
 INPUT_RATE = 48_000
@@ -15,10 +14,10 @@ VAD_FRAME_BYTES = 640  # 20 ms, mono 16-bit PCM at 16 kHz
 
 def mono_s16le_16khz(raw_s32):
     """Downmix the six microphone channels and resample S32_LE to 16 kHz S16_LE."""
-    samples = array("i")
-    samples.frombytes(raw_s32)
-    mixed = array("i", (sum(samples[offset + MIC_START_CHANNEL:offset + INPUT_CHANNELS]) // MIC_CHANNELS
-                        for offset in range(0, len(samples), INPUT_CHANNELS)))
+    samples = np.frombuffer(raw_s32, dtype="<i4").reshape(-1, INPUT_CHANNELS)
+    microphones = samples[:, MIC_START_CHANNEL:]
+    # Accumulate in 64 bits and retain the original floor division for signed PCM.
+    mixed = (microphones.sum(axis=1, dtype=np.int64) // MIC_CHANNELS).astype("<i4")
     mono16 = audioop.lin2lin(mixed.tobytes(), 4, 2)
     return audioop.ratecv(mono16, 2, 1, INPUT_RATE, OUTPUT_RATE, None)[0]
 
