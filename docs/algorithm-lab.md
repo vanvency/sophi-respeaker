@@ -62,7 +62,10 @@ llama-server -m /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf --host 127.0.0.1 --po
 | 阵列 | 反射和另一位说话人条件下，GCC-PHAT（仿真角度校正后）/ SRP-PHAT 中位角度误差 7° / 18.5°。延时求和较单麦在独立噪声下增益约 9.4 dB；加入反射和干扰说话人后约 0.2 dB。 |
 | 云端 ASR / Whisper.cpp tiny Q5 | 同一组 6 条干净普通话，CER 19.5% / 35.3%，RTF 约 0.10 / 0.43。后者用 Pi 5 两个 CPU 线程。 |
 | Zipformer 14M INT8 | 同样 6 条干净普通话，CER 35.8%，RTF 约 0.064，Pi 5 两个 CPU 线程。 |
+| pyannote + ERes2Net + 聚类 | 18 秒、两位声音、四回合的拼接试例 DER 30.4%，RTF 约 0.79。第三回合的说话人归错。这个样本不含重叠。 |
 | 云端摘要 | 一个含决策、待办和未定日期的小用例保留了预设的四组要点，耗时约 3.8 秒。 |
+
+SenseVoice INT8 和本地 Qwen2.5-1.5B 的权重未完整下载，记录为待实测。
 
 这些数字来自很小的试验集。它们支持把 Silero 放入下一轮有标注的真实会议对照；RNNoise、SRP-PHAT 和延时求和仍作为可选实验。Pi 的录音台继续使用当前生产配置。
 

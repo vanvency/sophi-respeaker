@@ -432,10 +432,13 @@ def diarization_error(reference, predicted, duration):
 
 def diarize(args):
     engine = sherpa()
-    cfg = engine.OfflineSpeakerDiarizationConfig()
-    cfg.segmentation.pyannote.model = require(args.segmentation, "speaker segmentation model")
-    cfg.embedding.model = require(args.embedding, "speaker embedding model")
-    cfg.clustering.num_clusters = args.speakers
+    segmentation = engine.OfflineSpeakerSegmentationModelConfig(
+        pyannote=engine.OfflineSpeakerSegmentationPyannoteModelConfig(
+            model=require(args.segmentation, "speaker segmentation model")))
+    embedding = engine.SpeakerEmbeddingExtractorConfig(model=require(args.embedding, "speaker embedding model"))
+    clustering = engine.FastClusteringConfig(num_clusters=args.speakers)
+    cfg = engine.OfflineSpeakerDiarizationConfig(
+        segmentation=segmentation, embedding=embedding, clustering=clustering)
     if not cfg.validate():
         raise ValueError("invalid speaker diarization configuration")
     pipeline = engine.OfflineSpeakerDiarization(cfg)
