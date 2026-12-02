@@ -38,3 +38,34 @@ class SummaryTests(unittest.TestCase):
         self.assertIn('model=demo', args[0])
         self.assertIn('Authorization: Bearer test-key', kwargs['input'])
         self.assertNotIn('test-key', ' '.join(args[0]))
+
+    def test_automatic_window_uses_audio_end_time(self):
+        app.state['lines'] = [
+            {'text': 'old', 'audio_end': 39.9},
+            {'text': 'boundary', 'audio_end': 40},
+            {'text': 'recent', 'audio_end': 95},
+            {'text': 'future', 'audio_end': 101},
+            {'text': '', 'audio_end': 99},
+        ]
+        self.assertEqual(app.summary_lines(100, 60), ('boundary', 'recent'))
+
+    def test_rejects_invalid_interval(self):
+        response = self.client.put('/api/summary/settings', json={
+            'enabled': True, 'interval': 0, 'window': 60,
+        })
+        self.assertEqual(response.status_code, 400)
+
+    @patch('app.summarize', return_value='測試總結')
+    @patch.multiple(app, LLM_BASE_URL='http://example.test/v1', LLM_MODEL='demo',
+                    summary_due=None, summary_result=None, last_auto_lines=(),
+                    summary_settings={'enabled': True, 'interval': 30, 'window': 60})
+    def test_auto_summary_runs_at_interval_without_repeating_the_same_text(self, summarize):
+        app.state['running'] = True
+        app.state['lines'] = [{'text': '有效语音', 'audio_end': 98}]
+        app.run_auto_summary(70, 0)
+        app.run_auto_summary(99, 29)
+        summarize.assert_not_called()
+        app.run_auto_summary(100, 30)
+        app.run_auto_summary(130, 60)
+        summarize.assert_called_once_with('有效语音')
+        self.assertEqual(app.summary_result['text'], '测试总结')

@@ -22,7 +22,7 @@ import numpy as np
 
 from flask import Flask, Response, jsonify, render_template, request
 from opencc import OpenCC
-from direction_processing import estimate_phase_direction
+from direction_processing import DirectionTracker, estimate_phase_direction
 from respeaker_io import ReSpeakerIO, direction_colors
 from recording_storage import RecordingArchive
 from speech_analysis import SpeechActivity
@@ -40,6 +40,9 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "60"))
 SUMMARY_MAX_CHARS = 24000
+SUMMARY_DEFAULTS = {"enabled": True, "interval": 30, "window": 60}
+SUMMARY_SETTINGS_FILE = Path(os.environ.get(
+    "SUMMARY_SETTINGS_FILE", Path.home() / ".config/sophi-respeaker/summary.json"))
 SIMPLIFIED_CHINESE = OpenCC("t2s.json")
 CHUNK_SECONDS = int(os.environ.get("CHUNK_SECONDS", "5"))
 DEVICE = os.environ.get("RESPEAKER_DEVICE", "hw:CARD=seeed8micvoicec,DEV=0")
@@ -76,6 +79,10 @@ state = {"running": False, "lines": [], "preview": None, "error": None,
 volume_history = deque(maxlen=600)
 lock = threading.Lock()
 summary_lock = threading.Lock()
+summary_settings = SUMMARY_DEFAULTS.copy()
+summary_result = None
+summary_due = None
+last_auto_lines = ()
 io = None
 asr_queue = queue.Queue(maxsize=8)
 prepare_queue = queue.Queue(maxsize=8)
@@ -122,7 +129,8 @@ def live_audio_snapshot(pcm, channels=8):
     direction["levels"] = levels
     dbfs = 20.0 * math.log10(max(1.0, peak) / PCM_FULL_SCALE)
     led_level = (dbfs - LED_QUIET_DBFS) / (LED_LOUD_DBFS - LED_QUIET_DBFS)
-    return {"levels": levels, "direction": direction, "dbfs": round(dbfs, 1),
+    mic_dbfs = [round(20.0 * math.log10(max(1.0, value) / PCM_FULL_SCALE), 1) for value in energies]
+    return {"levels": levels, "mic_dbfs": mic_dbfs, "direction": direction, "dbfs": round(dbfs, 1),
             "led_level": min(1.0, max(0.0, led_level))}
 
 
@@ -214,7 +222,8 @@ def record_transcript(text, report, direction, segment):
                 and previous["end_sample"] == segment["start_sample"] + segment["overlap_samples"]):
             text = trim_overlap(previous.get("raw_text", last["text"]), text)
     state["lines"].append({"time": report["finished"], "text": text, "file": report["file"],
-                           "direction": direction, "segments": [segment] if segment else []})
+                           "direction": direction, "segments": [segment] if segment else [],
+                           "audio_end": report.get("audio_end")})
     del state["lines"][:-100]
 
 
@@ -324,6 +333,7 @@ def asr_worker():
             elapsed = round(time.monotonic() - started, 3)
             report = asr_report(raw_wav.name, request_bytes, queue_wait_s, pipeline_started, elapsed, "ok", audio_s)
             report["text"] = text
+            report["audio_end"] = time.time() - (time.monotonic() - pipeline_started - audio_s)
             if segment:
                 segment = {**segment, "raw_text": text}
                 report["segment"] = segment
@@ -512,6 +522,7 @@ def capture_loop():
     last_preview_end = 0
     led_level = 0.0
     capture_started = stream_started = time.monotonic()
+    tracker = DirectionTracker()
     next_meter = 0.0
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     clip = f"chunk-{stamp}.wav"
@@ -541,7 +552,9 @@ def capture_loop():
             if len(live_pcm) >= live_bytes:
                 live_pcm = live_pcm[-live_bytes:]
                 snapshot = live_audio_snapshot(live_pcm)
-                direction = snapshot["direction"]
+                direction = tracker.update(snapshot["direction"])
+                snapshot["direction"] = direction
+                led_degree = direction.get("led_degree", direction["degree"])
                 target_level = snapshot.pop("led_level")
                 uncertain = direction["uncertain"]
                 led_level = 0.0 if uncertain else 0.5 * (led_level + target_level)
@@ -552,9 +565,9 @@ def capture_loop():
                             volume_history.append([round(now, 3), snapshot["dbfs"]])
                             next_meter = now + 0.09
                         state["live"] = {"updated": utcnow(), **snapshot,
-                                         "leds": direction_colors(direction["degree"], uncertain, led_level)}
+                                         "leds": direction_colors(led_degree, uncertain, led_level)}
                         state["direction"] = direction
-                        io.direction(direction["degree"], uncertain, led_level)
+                        io.direction(led_degree, uncertain, led_level)
                 speech_windows += int(direction["speech_active"])
             if segmenter:
                 vad_pending.extend(pcm)
@@ -657,6 +670,8 @@ def get_state():
     with lock:
         cutoff = time.time() - 60
         return jsonify({**state, "volume": [p for p in volume_history if p[0] >= cutoff],
+                        "summary": {"settings": summary_settings, "result": summary_result,
+                                    "busy": summary_lock.locked()},
                         "server_time": time.time(), "prepare_depth": prepare_queue.qsize()})
 
 def summarize(transcript):
@@ -685,12 +700,69 @@ def summarize(transcript):
     return text.strip()
 
 
+def summary_lines(now=None, window=None):
+    lines = []
+    for row in state["lines"]:
+        text = row["text"].strip()
+        if not text:
+            continue
+        if window is not None:
+            end = row.get("audio_end")
+            if end is None:
+                end = datetime.fromisoformat(row["time"]).timestamp()
+            if not now - window <= end <= now:
+                continue
+        lines.append(text)
+    return tuple(lines)
+
+
+def valid_summary_settings(data):
+    return (isinstance(data, dict) and set(data) == SUMMARY_DEFAULTS.keys()
+            and type(data["enabled"]) is bool
+            and type(data["interval"]) is int and 5 <= data["interval"] <= 3600
+            and type(data["window"]) is int and 5 <= data["window"] <= 3600)
+
+
+@app.route("/api/summary/settings", methods=["PUT"])
+def update_summary_settings():
+    global summary_settings, summary_due, last_auto_lines
+    data = request.get_json(silent=True)
+    if not valid_summary_settings(data):
+        return jsonify(error="间隔和窗口须为 5 至 3600 秒的整数。"), 400
+    with lock:
+        pending = SUMMARY_SETTINGS_FILE.with_suffix(".tmp")
+        try:
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_text(json.dumps(data), encoding="utf-8")
+            pending.replace(SUMMARY_SETTINGS_FILE)
+        except OSError:
+            return jsonify(error="无法保存总结设置。"), 500
+        summary_settings = data
+        summary_due = None
+        last_auto_lines = ()
+    return jsonify(data)
+
+
+def generate_summary(lines):
+    try:
+        transcript = "\n".join(lines)
+        text = summarize(transcript[-SUMMARY_MAX_CHARS:])
+        return {"text": SIMPLIFIED_CHINESE.convert(text), "line_count": len(lines),
+                "truncated": len(transcript) > SUMMARY_MAX_CHARS}, 200
+    except HTTPError as error:
+        return {"error": f"总结服务返回 HTTP {error.code}。"}, 502
+    except TimeoutError:
+        return {"error": "总结服务响应超时，请重试。"}, 504
+    except (URLError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return {"error": "无法获取总结，请检查服务配置或稍后重试。"}, 502
+
+
 @app.route("/api/summary", methods=["POST"])
 def create_summary():
     if not request.is_json:
         return jsonify(error="总结请求必须使用 JSON。"), 415
     with lock:
-        lines = [line["text"].strip() for line in state["lines"] if line["text"].strip()]
+        lines = summary_lines()
     if not lines:
         return jsonify(error="有已复核的转写后才能生成总结。"), 409
     if not LLM_BASE_URL or not LLM_MODEL:
@@ -698,18 +770,44 @@ def create_summary():
     if not summary_lock.acquire(blocking=False):
         return jsonify(error="已有总结正在生成，请稍后重试。"), 409
     try:
-        transcript = "\n".join(lines)
-        text = summarize(transcript[-SUMMARY_MAX_CHARS:])
-        return jsonify(text=SIMPLIFIED_CHINESE.convert(text), line_count=len(lines),
-                       truncated=len(transcript) > SUMMARY_MAX_CHARS)
-    except HTTPError as error:
-        return jsonify(error=f"总结服务返回 HTTP {error.code}。"), 502
-    except TimeoutError:
-        return jsonify(error="总结服务响应超时，请重试。"), 504
-    except (URLError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return jsonify(error="无法获取总结，请检查服务配置或稍后重试。"), 502
+        result, status = generate_summary(lines)
+        return jsonify(result), status
     finally:
         summary_lock.release()
+
+
+def run_auto_summary(now, elapsed):
+    global summary_due, last_auto_lines, summary_result
+    with lock:
+        settings = summary_settings
+        if not state["running"] or not settings["enabled"] or not LLM_BASE_URL or not LLM_MODEL:
+            summary_due = None
+            last_auto_lines = ()
+            return
+        if summary_due is None:
+            summary_due = elapsed + settings["interval"]
+        if elapsed < summary_due or not summary_lock.acquire(blocking=False):
+            return
+        summary_due = elapsed + settings["interval"]
+        lines = summary_lines(now, settings["window"])
+        if not lines or lines == last_auto_lines:
+            summary_lock.release()
+            return
+    try:
+        result, status = generate_summary(lines)
+        with lock:
+            if settings is summary_settings:
+                if status == 200:
+                    last_auto_lines = lines
+                summary_result = {**result, "time": utcnow(), "window": settings["window"]}
+    finally:
+        summary_lock.release()
+
+
+def summary_worker():
+    while True:
+        run_auto_summary(time.time(), time.monotonic())
+        time.sleep(0.5)
 
 
 @app.route("/api/start", methods=["POST"])
@@ -736,4 +834,11 @@ if __name__ == "__main__":
     threading.Thread(target=asr_worker, daemon=True, name="asr-worker").start()
     if ASR_PREVIEW_ENABLED:
         threading.Thread(target=preview_worker, daemon=True, name="audio-preview-worker").start()
+    try:
+        saved_settings = json.loads(SUMMARY_SETTINGS_FILE.read_text(encoding="utf-8"))
+        if valid_summary_settings(saved_settings):
+            summary_settings = saved_settings
+    except (OSError, ValueError):
+        pass
+    threading.Thread(target=summary_worker, daemon=True, name="summary-worker").start()
     app.run(host="0.0.0.0", port=8080, threaded=True)

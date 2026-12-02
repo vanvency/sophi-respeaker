@@ -7,8 +7,8 @@ const node = (tag, text = '', className = '') => {
   return el;
 };
 const board = $('board');
-function part(kind, index, count, radius) {
-  const angle = index * 2 * Math.PI / count;
+function part(kind, index, count, radius, offset = 0) {
+  const angle = index * 2 * Math.PI / count + offset;
   const el = node('i', '', `part ${kind}`);
   el.style.setProperty('--x', `${Math.sin(angle) * radius}px`);
   el.style.setProperty('--y', `${-Math.cos(angle) * radius}px`);
@@ -16,14 +16,11 @@ function part(kind, index, count, radius) {
   board.append(el);
   return el;
 }
-const leds = Array.from({length: 12}, (_, i) => part('led', i, 12, 93));
+const leds = Array.from({length: 12}, (_, i) => part('led', i, 12, 86, Math.PI / 6));
 const micParts = Array.from({length: 6}, (_, i) => {
-  const mic = part('mic', i, 6, 73);
+  const mic = part('mic', i, 6, 105, Math.PI / 6);
   mic.append(node('b', String(i + 1)));
-  const meter = node('div', `MIC ${i + 1}`, 'meter');
-  meter.append(node('i'));
-  $('mics').append(meter);
-  return {mic, meter};
+  return mic;
 });
 let spin = -12, tilt = 44, drag;
 const orient = () => {
@@ -49,17 +46,18 @@ function updateBoard(s) {
   $('direction').textContent = !s.running ? '待机' : d.uncertain ?
     (d.speech_active ? '方向不确定' : '等待语音') : `${d.degree}° · ${Math.round(100 * d.confidence)}%`;
   $('needle').hidden = !s.running || d.uncertain;
-  $('needle').style.setProperty('--direction', `${d.degree}deg`);
+  $('needle').style.setProperty('--direction', `${d.degree + 30}deg`);
   leds.forEach((led, i) => {
     const rgb = s.running ? (s.live.leds?.[i] || [5, 0, 0]) : [0, 32, 8];
     const shown = rgb.map(v => v ? Math.min(255, Math.round(255 * (v / 170) ** .65)) : 0);
     led.style.setProperty('--led', `rgb(${shown.join(',')})`);
     led.style.setProperty('--glow', `rgba(${shown.join(',')},${Math.min(.75, Math.max(...rgb) / 170)})`);
   });
-  micParts.forEach(({mic, meter}, i) => {
-    const level = s.running ? (s.live.levels[i] || 0) : 0;
-    meter.style.setProperty('--level', `${Math.round(level * 100)}%`);
-    mic.style.boxShadow = `0 0 ${level * 10}px #8ae6cb99`;
+  micParts.forEach((mic, i) => {
+    const dbfs = s.running ? s.live.mic_dbfs?.[i] : null;
+    const level = dbfs == null ? 0 : Math.max(0, Math.min(1, (dbfs + 75) / 60));
+    mic.style.setProperty('--arc', `${level * 100}%`);
+    mic.title = `MIC ${i + 1} · ${dbfs == null ? '—' : dbfs.toFixed(1)} dBFS`;
   });
   $('dbfs').textContent = s.running && s.live.dbfs != null ? `${s.live.dbfs.toFixed(1)} dBFS` : '— dBFS';
 }
@@ -163,7 +161,7 @@ function updateLogs(s) {
 }
 let latest, changing = false, diagnosticKey, summarizing = false;
 function updateSummaryButton() {
-  $('summarize').disabled = summarizing || !latest?.lines.some(line => line.text.trim());
+  $('summarize').disabled = summarizing || latest?.summary?.busy || !latest?.lines.some(line => line.text.trim());
 }
 async function poll() {
   try {
@@ -179,6 +177,7 @@ async function poll() {
     drawVolume(latest.volume, latest.server_time);
     updateTurns(latest);
     updateSummaryButton();
+    updateSummary(latest.summary);
     const key = JSON.stringify([latest.events.at(-1), latest.asr, latest.storage, latest.prepare_depth]);
     if (key !== diagnosticKey) { updateLogs(latest); diagnosticKey = key; }
   } catch (error) {
@@ -199,24 +198,91 @@ $('capture').addEventListener('click', async () => {
     $('status').textContent = `操作失败 · ${error.message}`;
   } finally { changing = false; }
 });
-$('summarize').addEventListener('click', async () => {
-  const status = $('summary-status');
+const tabs = [$('summary-tab'), $('hardware-tab')];
+function selectTab(active) {
+  for (const tab of tabs) {
+    const selected = tab === active;
+    tab.setAttribute('aria-selected', selected);
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute('aria-controls')).hidden = !selected;
+  }
+}
+tabs.forEach((tab, i) => {
+  tab.addEventListener('click', () => selectTab(tab));
+  tab.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[1] : tabs[1 - i];
+    event.preventDefault();
+    selectTab(next);
+    next.focus();
+  });
+});
+
+const settingsForm = $('summary-settings');
+let settingsKey, renderedSummary, editingSettings = false;
+function updateSummary(summary) {
+  if (!summary) return;
+  const key = JSON.stringify(summary.settings);
+  if (!editingSettings && key !== settingsKey) {
+    $('auto-summary').checked = summary.settings.enabled;
+    $('summary-interval').value = summary.settings.interval;
+    $('summary-window').value = summary.settings.window;
+    settingsKey = key;
+  }
+  const result = summary.result;
+  if (!summarizing && result && JSON.stringify(result) !== renderedSummary) {
+    renderedSummary = JSON.stringify(result);
+    if (result.error) $('summary-status').textContent = result.error;
+    else showSummary(result, `自动总结 · 最近 ${result.window} 秒 · ${timeLabel(result.time)}`);
+  }
+}
+function showSummary(result, label) {
   const output = $('summary-text');
+  output.textContent = result.text;
+  output.hidden = false;
+  output.scrollTop = 0;
+  $('summary-status').textContent = result.truncated ? `${label} · 已截取最新 24,000 字符` : label;
+}
+
+settingsForm.addEventListener('input', () => { editingSettings = true; });
+settingsForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/summary/settings', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        enabled: $('auto-summary').checked,
+        interval: $('summary-interval').valueAsNumber,
+        window: $('summary-window').valueAsNumber,
+      }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    settingsKey = JSON.stringify(result);
+    editingSettings = false;
+    $('summary-status').textContent = result.enabled ? '已保存自动总结设置。' : '自动总结已关闭。';
+  } catch (error) {
+    $('summary-status').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$('summarize').addEventListener('click', async () => {
   summarizing = true;
   updateSummaryButton();
-  status.textContent = '正在总结已复核的转写…';
+  $('summary-status').textContent = '正在总结已复核的转写…';
   try {
     const response = await fetch('/api/summary', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
-    output.textContent = result.text;
-    output.hidden = false;
-    output.scrollTop = 0;
-    status.textContent = result.truncated ? '基于最近 24,000 个转写字符' : `基于 ${result.line_count} 条已复核转写`;
+    showSummary(result, `手动总结 · ${result.line_count} 条已复核转写`);
   } catch (error) {
-    status.textContent = error.message;
+    $('summary-status').textContent = error.message;
   } finally {
     summarizing = false;
     updateSummaryButton();

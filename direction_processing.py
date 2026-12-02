@@ -66,3 +66,51 @@ def estimate_phase_direction(raw_s32, channels=CHANNELS):
     sector = int((degree + 30) // 60) % len(LABELS)
     return {"available": True, "degree": round(degree), "label": LABELS[sector],
             "confidence": confidence, "uncertain": confidence < 0.35, "source": "gcc_phat"}
+
+
+def angular_delta(target, reference):
+    return (target - reference + 180) % 360 - 180
+
+
+class DirectionTracker:
+    """Stabilize GCC-PHAT angles before selecting a pair of LEDs."""
+
+    def __init__(self):
+        self.angle = None
+        self.led_degree = None
+        self.candidate = None
+        self.candidate_count = 0
+        self.misses = 0
+
+    def update(self, estimate):
+        if not estimate["speech_active"]:
+            self.__init__()
+            return estimate
+        if estimate["uncertain"]:
+            self.candidate = None
+            self.misses += 1
+            if self.angle is None or self.misses > 2:
+                self.angle = self.led_degree = None
+                return estimate
+        else:
+            self.misses = 0
+            degree = estimate["degree"] % 360
+            if self.angle is None:
+                self.angle = degree
+            elif abs(delta := angular_delta(degree, self.angle)) <= 35:
+                self.angle = (self.angle + 0.22 * delta) % 360
+                self.candidate = None
+            else:
+                if self.candidate is None or abs(angular_delta(degree, self.candidate)) > 25:
+                    self.candidate, self.candidate_count = degree, 1
+                else:
+                    self.candidate_count += 1
+                    self.candidate = (self.candidate + angular_delta(degree, self.candidate)
+                                      / self.candidate_count) % 360
+                    if self.candidate_count >= 3:
+                        self.angle, self.candidate = self.candidate, None
+        if self.led_degree is None or abs(angular_delta(self.angle, self.led_degree)) > 21:
+            self.led_degree = int(self.angle // 30) * 30 + 15
+        sector = int((self.angle + 30) // 60) % len(LABELS)
+        return {**estimate, "degree": round(self.angle) % 360, "led_degree": self.led_degree,
+                "label": LABELS[sector], "uncertain": False}

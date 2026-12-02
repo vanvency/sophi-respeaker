@@ -19,31 +19,44 @@
       <div id="turns" class="turns" tabindex="0"><p class="empty">录音开始后，字幕将显示在这里。</p></div>
     </section>
     <div class="right">
-      <section class="panel hardware" aria-labelledby="hardware-title">
-        <div class="heading"><h2 id="hardware-title">设备方向</h2><span id="direction" class="mono">—</span></div>
+      <div class="panel side-panel">
+      <div class="side-tabs" role="tablist" aria-label="右侧面板">
+        <button type="button" role="tab" id="summary-tab" aria-controls="summary-panel" aria-selected="true">转写总结</button>
+        <button type="button" role="tab" id="hardware-tab" aria-controls="hardware-panel" aria-selected="false" tabindex="-1">设备方向</button>
+      </div>
+      <section class="summary" id="summary-panel" role="tabpanel" aria-labelledby="summary-tab">
+        <form id="summary-settings" class="summary-settings">
+          <label><input id="auto-summary" type="checkbox" checked> 自动总结</label>
+          <label>间隔 <input id="summary-interval" type="number" min="5" max="3600" value="30" required> 秒</label>
+          <label>窗口 <input id="summary-window" type="number" min="5" max="3600" value="60" required> 秒</label>
+          <button class="secondary" type="submit">保存</button>
+        </form>
+        <div class="summary-actions">
+          <p id="summary-status" role="status">等待已复核的转写。</p>
+          <button id="summarize" class="secondary" type="button" disabled>立即总结</button>
+        </div>
+        <div id="summary-text" tabindex="0" aria-label="总结内容" hidden></div>
+      </section>
+      <section class="hardware" id="hardware-panel" role="tabpanel" aria-labelledby="hardware-tab" hidden>
+
         <div class="scene" id="scene">
           <div id="board" class="board" aria-label="ReSpeaker 六麦克风、十二灯阵列">
             <div class="edge"></div><div class="pcb"></div><div class="board-line"></div>
-            <span class="pcb-label">ReSpeaker<small>6 MIC ARRAY</small></span>
+            <span class="pcb-label">ReSpeaker<small>SEEED · 6 MIC ARRAY</small></span>
             <i class="chip chip-one"></i><i class="chip chip-two"></i><i class="connector"></i>
             <i class="screw a"></i><i class="screw b"></i><i class="screw c"></i><i class="screw d"></i>
             <i id="needle" class="needle" hidden></i>
           </div>
         </div>
-        <div class="board-controls"><small>拖动旋转板卡</small><button id="reset" class="secondary" type="button">重置视角</button></div>
-        <div id="mics" class="mic-meters" aria-label="六路麦克风相对音量"></div>
+        <div class="board-controls"><span id="direction" class="mono">—</span><small>拖动旋转 · 麦克风 RMS</small><button id="reset" class="secondary" type="button">重置视角</button></div>
       </section>
+      </div>
       <section class="panel wave" aria-labelledby="volume-title">
         <div class="heading"><h2 id="volume-title">音量 · 最近 60 秒</h2><span id="dbfs" class="mono">— dBFS</span></div>
         <canvas id="volume" aria-label="过去六十秒的峰值麦克风 RMS 音量曲线"></canvas>
       </section>
     </div>
   </div>
-  <section class="panel summary" aria-labelledby="summary-title">
-    <div class="heading"><h2 id="summary-title">转写总结</h2><button id="summarize" type="button" disabled>生成总结</button></div>
-    <p id="summary-status" role="status">总结使用已复核的转写。</p>
-    <div id="summary-text" tabindex="0" aria-label="总结内容" hidden></div>
-  </section>
   <section class="panel diagnostics" aria-labelledby="diagnostic-title">
     <div class="heading"><h2 id="diagnostic-title">诊断日志</h2><label><span>显示</span> <select id="filter"><option value="asr">转写流程</option><option value="all">全部</option><option value="errors">异常</option></select></label></div>
     <dl id="metrics" class="metrics"></dl>
