@@ -130,8 +130,23 @@ function updateTurns(s) {
 
 const seconds = n => n == null ? '—' : `${n.toFixed(2)} s`;
 const size = n => n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GiB` : `${(n / 1024 ** 2).toFixed(1)} MiB`;
-const stages = {asr_preview:'临时字幕',asr_request:'长段复核',asr_queue:'待识别',audio_prepare:'音频预处理',speech_segment:'语音切片',capture:'录音',storage:'存储',pipeline:'采集流程',asr_skip:'语音筛选'};
+const stages = {asr_preview:'临时字幕',asr_request:'长段复核',asr_queue:'待识别',audio_prepare:'音频预处理',speech_segment:'语音切片',capture_xrun:'ALSA 溢出',capture:'录音',storage:'存储',pipeline:'采集流程',asr_skip:'语音筛选'};
 const statusLabels = {ok:'完成',started:'开始',queued:'排队',failed:'失败',deferred:'跳过',no_speech:'静音'};
+function updateCaptureDiagnostics(s) {
+  const d = s.capture_diagnostics;
+  if (!d) return;
+  $('capture-telemetry').textContent =
+    `${d.rate / 1000} kHz · ${d.format} · 接收 ${d.frames.toLocaleString()} 帧 · ALSA 溢出 ${d.overruns} 次 · 已报告至少 ${d.reported_overrun_ms.toFixed(1)} ms · 尾部残字节 ${d.tail_bytes}`;
+  const db = value => value == null ? '—' : `${value.toFixed(1)} dBFS`;
+  $('channel-metrics').replaceChildren(...d.channels.map((channel, index) => {
+    const number = index + 1;
+    const label = number === s.asr.mic_channel ? `${number} · ASR` : String(number);
+    const row = node('tr');
+    row.append(...[label, db(channel.rms_dbfs), db(channel.peak_dbfs), channel.clipped_total]
+      .map(value => node('td', value)));
+    return row;
+  }));
+}
 function updateLogs(s) {
   const a = s.asr, last = a.last;
   const preview = s.preview_metrics;
@@ -174,6 +189,7 @@ async function poll() {
     $('capture').textContent = latest.running ? '停止录音' : '开始录音';
     $('capture').disabled = changing;
     updateBoard(latest);
+    updateCaptureDiagnostics(latest);
     drawVolume(latest.volume, latest.server_time);
     updateTurns(latest);
     updateSummaryButton();

@@ -22,6 +22,7 @@ import numpy as np
 
 from flask import Flask, Response, jsonify, render_template, request
 from opencc import OpenCC
+from capture_diagnostics import channel_metrics, xrun_info
 from direction_processing import DirectionTracker, estimate_phase_direction
 from respeaker_io import ReSpeakerIO, direction_colors
 from recording_storage import RecordingArchive
@@ -61,13 +62,15 @@ LIVE_WINDOW_SECONDS = 0.10
 PCM_FULL_SCALE = 1 << (8 * SAMPLE_WIDTH - 1)
 LED_QUIET_DBFS = -65.0
 LED_LOUD_DBFS = -20.0
-ASR_QUIET_PROFILE_DBFS = -49.0
+ASR_MIC_CHANNEL = int(os.environ.get("ASR_MIC_CHANNEL", "5"))
+if not MIC_START_CHANNEL < ASR_MIC_CHANNEL <= MIC_START_CHANNEL + MIC_CHANNELS:
+    raise ValueError("ASR_MIC_CHANNEL must be an ALSA channel number from 3 to 8")
 ASR_VAD_QUIET_RMS = 155  # Approximately -46.5 dBFS in signed 16-bit PCM.
 
 app = Flask(__name__)
 state = {"running": False, "lines": [], "preview": None, "error": None,
          "asr": {"endpoint": ASR_URL, "queue": 0, "in_flight": None,
-                 "completed": 0, "failed": 0, "deferred": 0, "mode": ASR_SEGMENT_MODE, "last": None},
+                 "mic_channel": ASR_MIC_CHANNEL, "completed": 0, "failed": 0, "deferred": 0, "mode": ASR_SEGMENT_MODE, "last": None},
          "direction": {"available": False, "label": "WAITING", "degree": 0,
                        "confidence": 0.0, "source": "gcc_phat", "uncertain": True,
                        "speech_active": False, "speech_frames": 0},
@@ -85,6 +88,7 @@ summary_due = None
 last_auto_lines = ()
 io = None
 asr_queue = queue.Queue(maxsize=8)
+asr_results = queue.Queue(maxsize=8)
 prepare_queue = queue.Queue(maxsize=8)
 pending_preview = None
 preview_revision = None
@@ -316,8 +320,8 @@ def preview_worker():
         time.sleep(0.08)
 
 
-def asr_worker():
-    """Consume prepared clips without ever blocking the microphone loop."""
+def upload_worker():
+    """Send prepared clips to the configured transcription service."""
     while True:
         raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction, audio_s, segment = asr_queue.get()
         clip = raw_wav.name
@@ -329,8 +333,25 @@ def asr_worker():
         event(clip, "asr_request", "started", queue_wait_s=round(queue_wait_s, 3),
               request_bytes=request_bytes, endpoint=ASR_URL)
         try:
-            text = transcribe(asr_wav)
-            elapsed = round(time.monotonic() - started, 3)
+            text, error = transcribe(asr_wav), None
+        except Exception as exc:
+            text, error = None, str(exc)
+        elapsed = round(time.monotonic() - started, 3)
+        with lock:
+            state["asr"]["in_flight"] = None
+        asr_results.put((raw_wav, text, error, request_bytes, queue_wait_s, pipeline_started,
+                         elapsed, direction, audio_s, segment))
+
+
+def asr_worker():
+    """Publish transcription results independently of upload and capture."""
+    while True:
+        (raw_wav, text, error, request_bytes, queue_wait_s, pipeline_started,
+         elapsed, direction, audio_s, segment) = asr_results.get()
+        clip = raw_wav.name
+        try:
+            if error is not None:
+                raise RuntimeError(error)
             report = asr_report(raw_wav.name, request_bytes, queue_wait_s, pipeline_started, elapsed, "ok", audio_s)
             report["text"] = text
             report["audio_end"] = time.time() - (time.monotonic() - pipeline_started - audio_s)
@@ -348,7 +369,6 @@ def asr_worker():
                   rtf=report["rtf"], end_to_end_s=report["end_to_end_s"], chars=len(text), segment=segment,
                   tail_to_final_s=report.get("tail_to_final_s"))
         except Exception as exc:
-            elapsed = round(time.monotonic() - started, 3)
             report = asr_report(raw_wav.name, request_bytes, queue_wait_s, pipeline_started, elapsed, "failed", audio_s)
             report["error"] = str(exc)
             report["segment"] = segment
@@ -356,15 +376,14 @@ def asr_worker():
                 if segment:
                     clear_preview_result(segment["id"])
                 state["asr"]["failed"] += 1
-                state["error"] = str(exc)
                 state["asr"]["last"] = report
             event(clip, "asr_request", "failed", request_bytes=request_bytes, latency_s=elapsed,
                   end_to_end_s=report["end_to_end_s"], error=str(exc), segment=segment)
         finally:
             with lock:
-                state["asr"]["in_flight"] = None
                 state["asr"]["queue"] = asr_queue.qsize()
             clear_spool(raw_wav)
+            asr_results.task_done()
             asr_queue.task_done()
 
 
@@ -396,7 +415,6 @@ def prepare_worker():
             event(clip, "asr_queue", "queued", depth=asr_queue.qsize())
         except Exception as exc:
             with lock:
-                state["error"] = str(exc)
                 if segment:
                     clear_preview_result(segment["id"])
             event(clip, "audio_prepare", "failed", error=str(exc))
@@ -406,38 +424,15 @@ def prepare_worker():
             prepare_queue.task_done()
 
 def make_asr_audio(raw_wav, timeout=30):
-    """Create a speech-focused mono file from the six ReSpeaker microphones."""
+    """Extract one microphone and convert it to the ASR wire format."""
     output = raw_wav.with_name(raw_wav.stem + "-asr.wav")
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_wav),
-        "-filter_complex", asr_audio_filter(quiet_asr_audio(raw_wav)),
+        "-af", f"pan=mono|c0=c{ASR_MIC_CHANNEL - 1}",
         "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(output),
     ], text=True, capture_output=True, timeout=timeout, check=True)
     return output
 
-
-def quiet_asr_audio(raw_wav):
-    """Classify clips by their upper frame RMS without averaging long pauses into voiced frames."""
-    with wave.open(str(raw_wav), "rb") as source:
-        if source.getnchannels() != CHANNELS or source.getsampwidth() != SAMPLE_WIDTH:
-            return False
-        frames = source.getframerate() * FRAME_MS // 1000
-        blocks = source.getnframes() // frames
-        if not blocks:
-            return False
-        pcm = np.frombuffer(source.readframes(blocks * frames), dtype="<i4")
-    microphones = pcm.reshape(-1, CHANNELS)[:, MIC_START_CHANNEL:]
-    mono = microphones.mean(axis=1).reshape(blocks, frames) / PCM_FULL_SCALE
-    rms = np.sqrt(np.mean(mono * mono, axis=1))
-    return bool(np.quantile(rms, 0.9) < 10 ** (ASR_QUIET_PROFILE_DBFS / 20))
-
-
-def asr_audio_filter(quiet=False):
-    """Mix the microphones and level quiet speech locally before ASR."""
-    leveling = "f=90:g=5:m=80:r=0.045:p=0.85:b=1" if quiet else "f=150:g=7:p=0.95"
-    return ("pan=mono|c0=0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5+0.1667*c6+0.1667*c7,"
-            "highpass=f=90,lowpass=f=7600,afftdn=nr=4:nf=-80:tn=0:tr=0:gs=3,"
-            f"dynaudnorm={leveling}")
 
 def clear_spool(wav):
     try:
@@ -505,6 +500,23 @@ def submit_segment(segment, session, started, direction):
     queue_audio(wav, started + segment.start * FRAME_MS / 1000, direction, 1, audio_s, metadata)
 
 
+def capture_stderr(stream, clip, diagnostics):
+    """Drain ALSA stderr continuously so overruns are visible and cannot fill the pipe."""
+    with stream:
+        for raw in stream:
+            line = raw.decode(errors="replace").strip()
+            overrun, duration = xrun_info(line)
+            with lock:
+                diagnostics["alsa_message"] = line
+                if overrun:
+                    diagnostics["overruns"] += 1
+                    if duration is not None:
+                        diagnostics["reported_overrun_ms"] += duration
+            if overrun:
+                event(clip, "capture_xrun", "failed", duration_s=duration / 1000 if duration else None,
+                      error=line)
+
+
 def capture_loop():
     """Read one continuous raw PCM stream for live meters and fixed ASR windows."""
     frame_bytes = CHANNELS * SAMPLE_WIDTH
@@ -528,16 +540,27 @@ def capture_loop():
     clip = f"chunk-{stamp}.wav"
     event(clip, "capture", "started", device=DEVICE, channels=CHANNELS, sample_rate=SAMPLE_RATE)
     global capture_process, capture_thread
-    process = None
+    process = stderr_reader = None
+    diagnostics = {"device": DEVICE, "rate": SAMPLE_RATE, "format": "S32_LE",
+                   "frames": 0, "overruns": 0, "reported_overrun_ms": 0.0,
+                   "tail_bytes": 0, "channels": [], "alsa_message": None}
+    clipped_samples = [0] * CHANNELS
+    remainder = bytearray()
+    with lock:
+        state["capture_diagnostics"] = diagnostics
     try:
         RECORDINGS.mkdir(parents=True, exist_ok=True)
         release_capture_device()
         with lock:
             if not state["running"]:
                 return
-            process = subprocess.Popen(arecord_command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            process = subprocess.Popen(arecord_command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                                       env={**os.environ, "LC_ALL": "C"})
             capture_process = process
             stream_started = time.monotonic()
+        stderr_reader = threading.Thread(target=capture_stderr,
+                                         args=(process.stderr, clip, diagnostics), daemon=True)
+        stderr_reader.start()
         while True:
             with lock:
                 running = state["running"]
@@ -545,8 +568,21 @@ def capture_loop():
                 break
             pcm = process.stdout.read(read_bytes)
             if not pcm:
-                error = process.stderr.read().decode(errors="replace").strip() or "arecord stream ended"
-                raise RuntimeError(error)
+                stderr_reader.join(timeout=0.25)
+                raise RuntimeError(diagnostics["alsa_message"] or "arecord stream ended")
+            remainder.extend(pcm)
+            usable = len(remainder) // frame_bytes * frame_bytes
+            if not usable:
+                continue
+            pcm = bytes(remainder[:usable])
+            del remainder[:usable]
+            measurements = channel_metrics(pcm, CHANNELS)
+            with lock:
+                diagnostics["frames"] += usable // frame_bytes
+                for i, measurement in enumerate(measurements):
+                    clipped_samples[i] += measurement["clipped"]
+                    measurement["clipped_total"] = clipped_samples[i]
+                diagnostics["channels"] = measurements
             pending.extend(pcm)
             live_pcm.extend(pcm)
             if len(live_pcm) >= live_bytes:
@@ -593,8 +629,12 @@ def capture_loop():
                       bytes=len(chunk), direction=direction)
                 if not segmenter and speech_windows:
                     wav = SPOOL / clip
-                    write_pcm_wav(wav, chunk)
-                    queue_audio(wav, capture_started, direction, speech_windows, CHUNK_SECONDS)
+                    try:
+                        write_pcm_wav(wav, chunk)
+                        queue_audio(wav, capture_started, direction, speech_windows, CHUNK_SECONDS)
+                    except OSError as exc:
+                        clear_spool(wav)
+                        event(clip, "storage", "failed", error=str(exc))
                 speech_windows = 0
                 capture_started = time.monotonic()
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -613,7 +653,7 @@ def capture_loop():
         try:
             if segmenter and (segment := segmenter.finish()):
                 submit_segment(segment, session, stream_started, direction)
-            if pending and segmenter:
+            if pending:
                 # Retain the final partial archive window for locating the tail segment.
                 length = len(pending) // frame_bytes * frame_bytes
                 if length:
@@ -627,8 +667,11 @@ def capture_loop():
                     process.kill()
                     process.wait(timeout=5)
         finally:
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=0.25)
             invalidate_preview()
             with lock:
+                diagnostics["tail_bytes"] = len(remainder)
                 capture_process = None
                 capture_thread = None
 
@@ -831,6 +874,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
     io.standby()
     threading.Thread(target=prepare_worker, daemon=True, name="audio-prepare-worker").start()
+    threading.Thread(target=upload_worker, daemon=True, name="audio-upload-worker").start()
     threading.Thread(target=asr_worker, daemon=True, name="asr-worker").start()
     if ASR_PREVIEW_ENABLED:
         threading.Thread(target=preview_worker, daemon=True, name="audio-preview-worker").start()

@@ -59,6 +59,8 @@
   </div>
   <section class="panel diagnostics" aria-labelledby="diagnostic-title">
     <div class="heading"><h2 id="diagnostic-title">诊断日志</h2><label><span>显示</span> <select id="filter"><option value="asr">转写流程</option><option value="all">全部</option><option value="errors">异常</option></select></label></div>
+    <div class="heading"><h2>采集诊断</h2><small id="capture-telemetry">等待采集</small></div>
+    <div class="log-scroll"><table aria-label="ALSA 逐通道诊断"><thead><tr><th>ALSA 通道</th><th>音量 RMS</th><th>峰值</th><th>削波样本（累计）</th></tr></thead><tbody id="channel-metrics"></tbody></table></div>
     <dl id="metrics" class="metrics"></dl>
     <div class="log-scroll"><table><thead><tr><th>时间</th><th>阶段</th><th>状态</th><th>片段</th><th>指标 / 信息</th></tr></thead><tbody id="logs"></tbody></table></div>
   </section>
