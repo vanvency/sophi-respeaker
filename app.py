@@ -62,15 +62,22 @@ LIVE_WINDOW_SECONDS = 0.10
 PCM_FULL_SCALE = 1 << (8 * SAMPLE_WIDTH - 1)
 LED_QUIET_DBFS = -65.0
 LED_LOUD_DBFS = -20.0
+ASR_AUDIO_PROFILE = os.environ.get(
+    "ASR_AUDIO_PROFILE", "single" if "ASR_MIC_CHANNEL" in os.environ else "enhanced")
+if ASR_AUDIO_PROFILE not in {"enhanced", "single"}:
+    raise ValueError("ASR_AUDIO_PROFILE must be enhanced or single")
 ASR_MIC_CHANNEL = int(os.environ.get("ASR_MIC_CHANNEL", "5"))
 if not MIC_START_CHANNEL < ASR_MIC_CHANNEL <= MIC_START_CHANNEL + MIC_CHANNELS:
     raise ValueError("ASR_MIC_CHANNEL must be an ALSA channel number from 3 to 8")
+ASR_QUIET_PROFILE_DBFS = -49.0
 ASR_VAD_QUIET_RMS = 155  # Approximately -46.5 dBFS in signed 16-bit PCM.
 
 app = Flask(__name__)
 state = {"running": False, "session": None, "lines": [], "preview": None, "error": None,
          "asr": {"endpoint": ASR_URL, "queue": 0, "in_flight": None,
-                 "mic_channel": ASR_MIC_CHANNEL, "completed": 0, "failed": 0, "deferred": 0, "mode": ASR_SEGMENT_MODE, "last": None},
+                 "audio_profile": ASR_AUDIO_PROFILE,
+                 "mic_channel": ASR_MIC_CHANNEL if ASR_AUDIO_PROFILE == "single" else None,
+                 "completed": 0, "failed": 0, "deferred": 0, "mode": ASR_SEGMENT_MODE, "last": None},
          "direction": {"available": False, "label": "WAITING", "degree": 0,
                        "confidence": 0.0, "source": "gcc_phat", "uncertain": True,
                        "speech_active": False, "speech_frames": 0},
@@ -424,15 +431,40 @@ def prepare_worker():
             prepare_queue.task_done()
 
 def make_asr_audio(raw_wav, timeout=30):
-    """Extract one microphone and convert it to the ASR wire format."""
+    """Prepare 16 kHz mono speech for both preview and final recognition."""
     output = raw_wav.with_name(raw_wav.stem + "-asr.wav")
+    filters = (asr_audio_filter(quiet_asr_audio(raw_wav)) if ASR_AUDIO_PROFILE == "enhanced"
+               else f"pan=mono|c0=c{ASR_MIC_CHANNEL - 1}")
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_wav),
-        "-af", f"pan=mono|c0=c{ASR_MIC_CHANNEL - 1}",
+        "-af", filters,
         "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(output),
     ], text=True, capture_output=True, timeout=timeout, check=True)
     return output
 
+
+def quiet_asr_audio(raw_wav):
+    """Classify clips by their upper frame RMS without averaging long pauses into voiced frames."""
+    with wave.open(str(raw_wav), "rb") as source:
+        if source.getnchannels() != CHANNELS or source.getsampwidth() != SAMPLE_WIDTH:
+            return False
+        frames = source.getframerate() * FRAME_MS // 1000
+        blocks = source.getnframes() // frames
+        if not blocks:
+            return False
+        pcm = np.frombuffer(source.readframes(blocks * frames), dtype="<i4")
+    microphones = pcm.reshape(-1, CHANNELS)[:, MIC_START_CHANNEL:]
+    mono = microphones.mean(axis=1).reshape(blocks, frames) / PCM_FULL_SCALE
+    rms = np.sqrt(np.mean(mono * mono, axis=1))
+    return bool(np.quantile(rms, 0.9) < 10 ** (ASR_QUIET_PROFILE_DBFS / 20))
+
+
+def asr_audio_filter(quiet=False):
+    """Mix the microphones and level quiet speech locally before ASR."""
+    leveling = "f=90:g=5:m=80:r=0.045:p=0.85:b=1" if quiet else "f=150:g=7:p=0.95"
+    return ("pan=mono|c0=0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5+0.1667*c6+0.1667*c7,"
+            "highpass=f=90,lowpass=f=7600,afftdn=nr=4:nf=-80:tn=0:tr=0:gs=3,"
+            f"dynaudnorm={leveling}")
 
 def clear_spool(wav):
     try:

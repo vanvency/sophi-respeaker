@@ -151,6 +151,7 @@ function updateLogs(s) {
   const a = s.asr, last = a.last;
   const preview = s.preview_metrics;
   const metrics = [
+    ['转写输入', a.audio_profile === 'enhanced' ? '六麦混音增强' : `第 ${a.mic_channel} 路原音`],
     ['预处理 / ASR 队列', `${s.prepare_depth} / ${a.queue}`], ['识别耗时', seconds(last?.latency_s)],
     ['片段尾到复核', seconds(last?.tail_to_final_s)], ['音频尾到临时字幕', seconds(preview.tail_delay_s)], ['临时字幕处理', seconds(preview.latency_s)],
     ['最近请求体', last ? `${Math.round(last.request_bytes / 1024)} KiB` : '—'], ['复核 RTF', last?.rtf?.toFixed(3) ?? '—'], ['完成 / 失败 / 跳过', `${a.completed} / ${a.failed} / ${a.deferred}`],
