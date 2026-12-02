@@ -1,5 +1,6 @@
 import unittest
 from array import array
+from unittest.mock import Mock
 
 from speech_analysis import SpeechActivity, mono_s16le_16khz
 
@@ -19,6 +20,27 @@ class SpeechAnalysisTests(unittest.TestCase):
         pcm = mono_s16le_16khz(frames.tobytes())
 
         self.assertEqual(pcm, bytes(len(pcm)))
+
+    def test_gain_for_detection_boosts_quiet_samples_without_wrapping_loud_samples(self):
+        detector = SpeechActivity(quiet_rms=155)
+        detector._quiet_vad = Mock()
+        for sample, expected in ((131072, 4), (0, 0), (2**30, 32767)):
+            frames = array("i", [0, 0] + [sample] * 6) * 960
+            detector.classify_frames(frames.tobytes())
+            frame, rate = detector._quiet_vad.is_speech.call_args.args
+            self.assertEqual(rate, 16000)
+            self.assertEqual(array("h", frame).tolist(), [expected] * 320)
+
+    def test_recent_loud_speech_suspends_quiet_detection(self):
+        detector = SpeechActivity(quiet_rms=155)
+        detector._vad = Mock()
+        detector._vad.is_speech.return_value = False
+        detector._quiet_vad = Mock()
+        detector._quiet_vad.is_speech.return_value = True
+        quiet = (array("i", [0, 0] + [131072] * 6) * 960).tobytes()
+        loud = (array("i", [0, 0] + [2**25] * 6) * 960).tobytes()
+        self.assertEqual(detector.classify_frames(quiet), [True])
+        self.assertEqual(detector.classify_frames(loud + quiet), [False, False])
 
     def test_silence_has_no_active_vad_frames(self):
         detector = SpeechActivity(mode=2, hangover_windows=0)

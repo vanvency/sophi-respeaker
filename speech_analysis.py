@@ -9,6 +9,7 @@ INPUT_CHANNELS = 8
 OUTPUT_RATE = 16_000
 MIC_CHANNELS = 6
 MIC_START_CHANNEL = 2
+QUIET_HISTORY_FRAMES = 750  # 15 seconds
 VAD_FRAME_BYTES = 640  # 20 ms, mono 16-bit PCM at 16 kHz
 
 
@@ -24,15 +25,30 @@ def mono_s16le_16khz(raw_s32):
 
 class SpeechActivity:
     """Run WebRTC VAD on 20 ms frames and bridge normal speech gaps."""
-    def __init__(self, mode=2, hangover_windows=5):
+    def __init__(self, mode=2, hangover_windows=5, quiet_rms=None):
         self._vad = webrtcvad.Vad(mode)
+        self._quiet_vad = webrtcvad.Vad(mode) if quiet_rms is not None else None
+        self._quiet_rms = quiet_rms
+        self._loud_history = 0
         self._hangover = 0
         self._hangover_windows = hangover_windows
 
     def classify_frames(self, raw_s32):
         pcm = mono_s16le_16khz(raw_s32)
-        return [self._vad.is_speech(pcm[offset:offset + VAD_FRAME_BYTES], OUTPUT_RATE)
-                for offset in range(0, len(pcm) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES)]
+        flags = []
+        for offset in range(0, len(pcm) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES):
+            frame = pcm[offset:offset + VAD_FRAME_BYTES]
+            speech = self._vad.is_speech(frame, OUTPUT_RATE)
+            if self._quiet_vad is not None:
+                if audioop.rms(frame, 2) >= self._quiet_rms:
+                    self._loud_history = QUIET_HISTORY_FRAMES
+                else:
+                    self._loud_history = max(0, self._loud_history - 1)
+                quiet_speech = self._quiet_vad.is_speech(audioop.mul(frame, 2, 2.0), OUTPUT_RATE)
+                if not self._loud_history:
+                    speech = quiet_speech
+            flags.append(speech)
+        return flags
 
     def analyse(self, raw_s32):
         speech_frames = sum(self.classify_frames(raw_s32))

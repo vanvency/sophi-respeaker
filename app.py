@@ -16,6 +16,8 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
+
 from flask import Flask, Response, jsonify, render_template
 from direction_processing import estimate_phase_direction
 from respeaker_io import ReSpeakerIO, direction_colors
@@ -45,6 +47,8 @@ LIVE_WINDOW_SECONDS = 0.10
 PCM_FULL_SCALE = 1 << (8 * SAMPLE_WIDTH - 1)
 LED_QUIET_DBFS = -65.0
 LED_LOUD_DBFS = -20.0
+ASR_QUIET_PROFILE_DBFS = -49.0
+ASR_VAD_QUIET_RMS = 155  # Approximately -46.5 dBFS in signed 16-bit PCM.
 
 app = Flask(__name__)
 state = {"running": False, "lines": [], "preview": None, "error": None,
@@ -377,17 +381,34 @@ def make_asr_audio(raw_wav, timeout=30):
     output = raw_wav.with_name(raw_wav.stem + "-asr.wav")
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_wav),
-        "-filter_complex", asr_audio_filter(),
+        "-filter_complex", asr_audio_filter(quiet_asr_audio(raw_wav)),
         "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(output),
     ], text=True, capture_output=True, timeout=timeout, check=True)
     return output
 
 
-def asr_audio_filter():
-    """Mix the six microphones, retain speech frequencies, and suppress stationary noise."""
+def quiet_asr_audio(raw_wav):
+    """Classify clips by their upper frame RMS without averaging long pauses into voiced frames."""
+    with wave.open(str(raw_wav), "rb") as source:
+        if source.getnchannels() != CHANNELS or source.getsampwidth() != SAMPLE_WIDTH:
+            return False
+        frames = source.getframerate() * FRAME_MS // 1000
+        blocks = source.getnframes() // frames
+        if not blocks:
+            return False
+        pcm = np.frombuffer(source.readframes(blocks * frames), dtype="<i4")
+    microphones = pcm.reshape(-1, CHANNELS)[:, MIC_START_CHANNEL:]
+    mono = microphones.mean(axis=1).reshape(blocks, frames) / PCM_FULL_SCALE
+    rms = np.sqrt(np.mean(mono * mono, axis=1))
+    return bool(np.quantile(rms, 0.9) < 10 ** (ASR_QUIET_PROFILE_DBFS / 20))
+
+
+def asr_audio_filter(quiet=False):
+    """Mix the microphones and level quiet speech locally before ASR."""
+    leveling = "f=90:g=5:m=80:r=0.045:p=0.85:b=1" if quiet else "f=150:g=7:p=0.95"
     return ("pan=mono|c0=0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5+0.1667*c6+0.1667*c7,"
             "highpass=f=90,lowpass=f=7600,afftdn=nr=4:nf=-80:tn=0:tr=0:gs=3,"
-            "dynaudnorm=f=150:g=7:p=0.95")
+            f"dynaudnorm={leveling}")
 
 def clear_spool(wav):
     try:
@@ -464,7 +485,8 @@ def capture_loop():
     pending, live_pcm = bytearray(), bytearray()
     vad_pending = bytearray()
     segmenter = SpeechSegmenter(VAD_RAW_BYTES) if ASR_SEGMENT_MODE == "vad" else None
-    detector = SpeechActivity() if segmenter else None
+    # Boost only VAD input so quiet phonemes can reach ASR without changing the recording.
+    detector = SpeechActivity(quiet_rms=ASR_VAD_QUIET_RMS) if segmenter else None
     session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     direction = state["live"]["direction"]
     speech_windows = 0
