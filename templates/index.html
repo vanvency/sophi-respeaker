@@ -39,6 +39,11 @@
       </section>
     </div>
   </div>
+  <section class="panel summary" aria-labelledby="summary-title">
+    <div class="heading"><h2 id="summary-title">转写总结</h2><button id="summarize" type="button" disabled>生成总结</button></div>
+    <p id="summary-status" role="status">总结使用已复核的转写。</p>
+    <div id="summary-text" tabindex="0" aria-label="总结内容" hidden></div>
+  </section>
   <section class="panel diagnostics" aria-labelledby="diagnostic-title">
     <div class="heading"><h2 id="diagnostic-title">诊断日志</h2><label><span>显示</span> <select id="filter"><option value="asr">转写流程</option><option value="all">全部</option><option value="errors">异常</option></select></label></div>
     <dl id="metrics" class="metrics"></dl>

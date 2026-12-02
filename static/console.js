@@ -161,7 +161,10 @@ function updateLogs(s) {
     return row;
   }));
 }
-let latest, changing = false, diagnosticKey;
+let latest, changing = false, diagnosticKey, summarizing = false;
+function updateSummaryButton() {
+  $('summarize').disabled = summarizing || !latest?.lines.some(line => line.text.trim());
+}
 async function poll() {
   try {
     const response = await fetch('/api/state', {cache:'no-store'});
@@ -175,6 +178,7 @@ async function poll() {
     updateBoard(latest);
     drawVolume(latest.volume, latest.server_time);
     updateTurns(latest);
+    updateSummaryButton();
     const key = JSON.stringify([latest.events.at(-1), latest.asr, latest.storage, latest.prepare_depth]);
     if (key !== diagnosticKey) { updateLogs(latest); diagnosticKey = key; }
   } catch (error) {
@@ -194,5 +198,28 @@ $('capture').addEventListener('click', async () => {
   } catch (error) {
     $('status').textContent = `操作失败 · ${error.message}`;
   } finally { changing = false; }
+});
+$('summarize').addEventListener('click', async () => {
+  const status = $('summary-status');
+  const output = $('summary-text');
+  summarizing = true;
+  updateSummaryButton();
+  status.textContent = '正在总结已复核的转写…';
+  try {
+    const response = await fetch('/api/summary', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    output.textContent = result.text;
+    output.hidden = false;
+    output.scrollTop = 0;
+    status.textContent = result.truncated ? '基于最近 24,000 个转写字符' : `基于 ${result.line_count} 条已复核转写`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    summarizing = false;
+    updateSummaryButton();
+  }
 });
 poll();
