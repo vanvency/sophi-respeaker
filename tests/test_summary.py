@@ -8,7 +8,7 @@ import app
 class SummaryTests(unittest.TestCase):
     def setUp(self):
         self.client = app.app.test_client()
-        runtime = {'lines': [{'text': '周四复查设备。'}, {'text': ''}],
+        runtime = {'session': None, 'lines': [{'text': '周四复查设备。'}, {'text': ''}],
                    'preview': {'text': '未复核草稿'}}
         active = patch.object(app, 'state', runtime)
         active.start()
@@ -22,6 +22,64 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, {'text': '周四复查设备。', 'line_count': 1, 'truncated': False})
         summarize.assert_called_once_with('周四复查设备。')
+
+    @patch('app.summarize', return_value='旧会议的总结')
+    @patch.multiple(app, LLM_BASE_URL='http://example.test/v1', LLM_MODEL='demo')
+    def test_manual_summary_rejects_a_request_for_a_previous_meeting(self, summarize):
+        app.state['session'] = 'current'
+        response = self.client.post('/api/summary', json={'session': 'previous'})
+        self.assertEqual(response.status_code, 409)
+        summarize.assert_not_called()
+
+    @patch('app.summarize')
+    @patch.multiple(app, LLM_BASE_URL='http://example.test/v1', LLM_MODEL='demo')
+    def test_manual_summary_discards_a_result_if_a_new_meeting_started(self, summarize):
+        app.state['session'] = 'previous'
+
+        def finish_after_new_meeting(_transcript):
+            app.state['session'] = 'current'
+            return '旧会议的总结'
+
+        summarize.side_effect = finish_after_new_meeting
+        response = self.client.post('/api/summary', json={'session': 'previous'})
+        self.assertEqual(response.status_code, 409)
+        self.assertNotIn('text', response.json)
+
+    @patch('app.summarize')
+    @patch.multiple(app, LLM_BASE_URL='http://example.test/v1', LLM_MODEL='demo',
+                    summary_due=0, summary_result=None, last_auto_lines=(),
+                    summary_settings={'enabled': True, 'interval': 30, 'window': 60})
+    def test_auto_summary_discards_a_result_if_a_new_meeting_started(self, summarize):
+        app.state.update(session='previous', running=True)
+        app.state['lines'][0]['audio_end'] = 98
+
+        def finish_after_new_meeting(_transcript):
+            app.state['session'] = 'current'
+            return '旧会议的总结'
+
+        summarize.side_effect = finish_after_new_meeting
+        app.run_auto_summary(100, 30)
+        self.assertIsNone(app.summary_result)
+        self.assertFalse(app.summary_lock.locked())
+
+    @patch('app.threading.Thread')
+    @patch('app.io')
+    @patch.multiple(app, capture_thread=None, summary_result={'text': '上一场'},
+                    summary_due=50, last_auto_lines=('上一场',))
+    def test_new_recording_resets_previous_meeting_and_accepts_its_own_tail(self, _io, thread):
+        app.state['session'] = 'previous'
+        self.assertTrue(app.start_listening())
+        current = app.state['session']
+        self.assertNotEqual(current, 'previous')
+        self.assertEqual(thread.call_args.kwargs['args'], (current,))
+        self.assertIsNone(app.summary_result)
+        self.assertIsNone(app.summary_due)
+
+        app.state['running'] = False
+        report = {'file': 'chunk.wav', 'finished': 'now'}
+        app.record_transcript('上一场迟到的句子', report, {}, None, 'previous')
+        app.record_transcript('这一场的尾句', report, {}, None, current)
+        self.assertEqual(app.summary_lines(), ('这一场的尾句',))
 
     def test_requires_finalized_text(self):
         app.state['lines'].clear()

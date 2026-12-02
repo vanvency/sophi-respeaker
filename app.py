@@ -68,7 +68,7 @@ if not MIC_START_CHANNEL < ASR_MIC_CHANNEL <= MIC_START_CHANNEL + MIC_CHANNELS:
 ASR_VAD_QUIET_RMS = 155  # Approximately -46.5 dBFS in signed 16-bit PCM.
 
 app = Flask(__name__)
-state = {"running": False, "lines": [], "preview": None, "error": None,
+state = {"running": False, "session": None, "lines": [], "preview": None, "error": None,
          "asr": {"endpoint": ASR_URL, "queue": 0, "in_flight": None,
                  "mic_channel": ASR_MIC_CHANNEL, "completed": 0, "failed": 0, "deferred": 0, "mode": ASR_SEGMENT_MODE, "last": None},
          "direction": {"available": False, "label": "WAITING", "degree": 0,
@@ -216,8 +216,8 @@ def asr_report(file_name, request_bytes, queue_wait_s, pipeline_started, latency
             "end_to_end_s": round(time.monotonic() - pipeline_started, 3)}
 
 
-def record_transcript(text, report, direction, segment):
-    if not any(character.isalnum() for character in text):
+def record_transcript(text, report, direction, segment, session):
+    if session != state["session"] or not any(character.isalnum() for character in text):
         return
     last = state["lines"][-1] if state["lines"] else None
     if last and segment and segment["overlap_samples"]:
@@ -323,7 +323,7 @@ def preview_worker():
 def upload_worker():
     """Send prepared clips to the configured transcription service."""
     while True:
-        raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction, audio_s, segment = asr_queue.get()
+        raw_wav, asr_wav, request_bytes, queued_at, pipeline_started, direction, audio_s, segment, session = asr_queue.get()
         clip = raw_wav.name
         started = time.monotonic()
         queue_wait_s = started - queued_at
@@ -340,14 +340,14 @@ def upload_worker():
         with lock:
             state["asr"]["in_flight"] = None
         asr_results.put((raw_wav, text, error, request_bytes, queue_wait_s, pipeline_started,
-                         elapsed, direction, audio_s, segment))
+                         elapsed, direction, audio_s, segment, session))
 
 
 def asr_worker():
     """Publish transcription results independently of upload and capture."""
     while True:
         (raw_wav, text, error, request_bytes, queue_wait_s, pipeline_started,
-         elapsed, direction, audio_s, segment) = asr_results.get()
+         elapsed, direction, audio_s, segment, session) = asr_results.get()
         clip = raw_wav.name
         try:
             if error is not None:
@@ -362,7 +362,7 @@ def asr_worker():
             with lock:
                 state["asr"]["completed"] += 1
                 state["asr"]["last"] = report
-                record_transcript(text, report, direction, segment)
+                record_transcript(text, report, direction, segment, session)
                 if segment:
                     clear_preview_result(segment["id"])
             event(clip, "asr_request", "ok", request_bytes=request_bytes, latency_s=elapsed,
@@ -390,7 +390,7 @@ def asr_worker():
 def prepare_worker():
     """Convert complete PCM windows while the capture stream continues uninterrupted."""
     while True:
-        raw_wav, pipeline_started, direction, speech_windows, audio_s, segment = prepare_queue.get()
+        raw_wav, pipeline_started, direction, speech_windows, audio_s, segment, session = prepare_queue.get()
         clip = raw_wav.name
         queued = False
         try:
@@ -405,7 +405,7 @@ def prepare_worker():
             queued_at = time.monotonic()
             try:
                 asr_queue.put_nowait((raw_wav, asr_wav, request_bytes, queued_at, pipeline_started,
-                                      direction, audio_s, segment))
+                                      direction, audio_s, segment, session))
                 queued = True
             except queue.Full:
                 defer_asr(clip, "asr_queue", segment)
@@ -467,9 +467,9 @@ def write_pcm_wav(wav_path, pcm):
         output_wav.writeframes(pcm)
 
 
-def queue_audio(wav, started, direction, speech_windows, audio_s, segment=None):
+def queue_audio(wav, started, direction, speech_windows, audio_s, *, session, segment=None):
     try:
-        prepare_queue.put_nowait((wav, started, direction, speech_windows, audio_s, segment))
+        prepare_queue.put_nowait((wav, started, direction, speech_windows, audio_s, segment, session))
     except queue.Full:
         clear_spool(wav)
         defer_asr(wav.name, "prepare_queue", segment)
@@ -497,7 +497,8 @@ def submit_segment(segment, session, started, direction):
         return
     audio_s = (segment.end - segment.start) * FRAME_MS / 1000
     event(wav.name, "speech_segment", "ok", segment=metadata, audio_s=audio_s)
-    queue_audio(wav, started + segment.start * FRAME_MS / 1000, direction, 1, audio_s, metadata)
+    queue_audio(wav, started + segment.start * FRAME_MS / 1000, direction, 1, audio_s,
+                session=session, segment=metadata)
 
 
 def capture_stderr(stream, clip, diagnostics):
@@ -517,7 +518,7 @@ def capture_stderr(stream, clip, diagnostics):
                       error=line)
 
 
-def capture_loop():
+def capture_loop(session):
     """Read one continuous raw PCM stream for live meters and fixed ASR windows."""
     frame_bytes = CHANNELS * SAMPLE_WIDTH
     chunk_bytes = SAMPLE_RATE * frame_bytes * CHUNK_SECONDS
@@ -528,7 +529,6 @@ def capture_loop():
     segmenter = SpeechSegmenter(VAD_RAW_BYTES) if ASR_SEGMENT_MODE == "vad" else None
     # Boost only VAD input so quiet phonemes can reach ASR without changing the recording.
     detector = SpeechActivity(quiet_rms=ASR_VAD_QUIET_RMS) if segmenter else None
-    session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     direction = state["live"]["direction"]
     speech_windows = 0
     last_preview_end = 0
@@ -631,7 +631,7 @@ def capture_loop():
                     wav = SPOOL / clip
                     try:
                         write_pcm_wav(wav, chunk)
-                        queue_audio(wav, capture_started, direction, speech_windows, CHUNK_SECONDS)
+                        queue_audio(wav, capture_started, direction, speech_windows, CHUNK_SECONDS, session=session)
                     except OSError as exc:
                         clear_spool(wav)
                         event(clip, "storage", "failed", error=str(exc))
@@ -677,16 +677,23 @@ def capture_loop():
 
 
 def start_listening():
-    global capture_thread
+    global capture_thread, summary_due, summary_result, last_auto_lines
     with lock:
         if capture_thread is not None:
             return False
         io.recording()
+        session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        state["session"] = session
+        state["lines"].clear()
+        state["preview"] = None
+        summary_due = None
+        summary_result = None
+        last_auto_lines = ()
         state["live"] = {"updated": None, "levels": [0.0] * MIC_CHANNELS,
                          "direction": {"degree": 0, "uncertain": True, "speech_active": False},
                          "leds": direction_colors(0, True)}
         state["running"], state["error"] = True, None
-        capture_thread = threading.Thread(target=capture_loop, daemon=True)
+        capture_thread = threading.Thread(target=capture_loop, args=(session,), daemon=True)
         capture_thread.start()
     return True
 
@@ -804,7 +811,11 @@ def generate_summary(lines):
 def create_summary():
     if not request.is_json:
         return jsonify(error="总结请求必须使用 JSON。"), 415
+    request_data = request.get_json(silent=True)
     with lock:
+        session = state["session"]
+        if isinstance(request_data, dict) and "session" in request_data and request_data["session"] != session:
+            return jsonify(error="录音会话已切换，请重试。"), 409
         lines = summary_lines()
     if not lines:
         return jsonify(error="有已复核的转写后才能生成总结。"), 409
@@ -814,6 +825,9 @@ def create_summary():
         return jsonify(error="已有总结正在生成，请稍后重试。"), 409
     try:
         result, status = generate_summary(lines)
+        with lock:
+            if state["session"] != session:
+                return jsonify(error="录音会话已切换，请重试。"), 409
         return jsonify(result), status
     finally:
         summary_lock.release()
@@ -832,6 +846,7 @@ def run_auto_summary(now, elapsed):
         if elapsed < summary_due or not summary_lock.acquire(blocking=False):
             return
         summary_due = elapsed + settings["interval"]
+        session = state["session"]
         lines = summary_lines(now, settings["window"])
         if not lines or lines == last_auto_lines:
             summary_lock.release()
@@ -839,7 +854,7 @@ def run_auto_summary(now, elapsed):
     try:
         result, status = generate_summary(lines)
         with lock:
-            if settings is summary_settings:
+            if settings is summary_settings and state["session"] == session:
                 if status == 200:
                     last_auto_lines = lines
                 summary_result = {**result, "time": utcnow(), "window": settings["window"]}

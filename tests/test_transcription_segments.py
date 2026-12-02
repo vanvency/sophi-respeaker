@@ -50,8 +50,9 @@ class TranscriptionSegmentTests(unittest.TestCase):
         state = {'lines': []}
         first = {'session': 'a', 'start_sample': 0, 'end_sample': 9600, 'overlap_samples': 0}
         second = {'session': 'a', 'start_sample': 4800, 'end_sample': 14400, 'overlap_samples': 4800}
+        state['session'] = first['session']
         with patch.object(app, 'state', state):
-            app.record_transcript('明天安排开会。', {'file': 'one.wav', 'finished': 'now'}, {}, first)
-            app.record_transcript('安排开会，然后吃饭。', {'file': 'two.wav', 'finished': 'later'}, {}, second)
+            app.record_transcript('明天安排开会。', {'file': 'one.wav', 'finished': 'now'}, {}, first, first['session'])
+            app.record_transcript('安排开会，然后吃饭。', {'file': 'two.wav', 'finished': 'later'}, {}, second, second['session'])
         self.assertEqual([line['text'] for line in state['lines']], ['明天安排开会。', '然后吃饭。'])
         self.assertEqual([line['segments'] for line in state['lines']], [[first], [second]])

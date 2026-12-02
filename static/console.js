@@ -182,7 +182,15 @@ async function poll() {
   try {
     const response = await fetch('/api/state', {cache:'no-store'});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const previousSession = latest?.session;
     latest = await response.json();
+    if (previousSession !== latest.session) {
+      renderedSummary = undefined;
+      const output = $('summary-text');
+      output.textContent = '';
+      output.hidden = true;
+      $('summary-status').textContent = '等待已复核的转写。';
+    }
     $('status').textContent = latest.error || (latest.running ? '录音中' : '待机');
     $('status').classList.toggle('live', latest.running);
     $('capture').classList.toggle('stop', latest.running);
@@ -287,18 +295,20 @@ settingsForm.addEventListener('submit', async event => {
 });
 
 $('summarize').addEventListener('click', async () => {
+  const session = latest.session;
   summarizing = true;
   updateSummaryButton();
   $('summary-status').textContent = '正在总结已复核的转写…';
   try {
     const response = await fetch('/api/summary', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session}),
     });
     const result = await response.json();
+    if (session !== latest.session) return;
     if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
     showSummary(result, `手动总结 · ${result.line_count} 条已复核转写`);
   } catch (error) {
-    $('summary-status').textContent = error.message;
+    if (session === latest.session) $('summary-status').textContent = error.message;
   } finally {
     summarizing = false;
     updateSummaryButton();
