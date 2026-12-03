@@ -44,3 +44,52 @@ class SingleMicrophoneTests(unittest.TestCase):
             self.assertGreater(peak, 300)
             self.assertLess(peak, 32767)
             self.assertEqual(path.read_bytes(), original)
+
+
+@patch.object(app, "ASR_AUDIO_PROFILE", "enhanced")
+class SparseTranscriptionTests(unittest.TestCase):
+    raw = Path("speech.wav")
+    prepared = Path("speech-asr.wav")
+    segment = {"id": "speech"}
+    recovered = "第一步要梳理知识工作的目标和输入第二步要明确输出标准再验证结果"
+    confirming = "第一步要梳理知识工作的目标和输入第二步要确认输出标准再验证结果"
+
+    @patch("app.event")
+    @patch("app.convert_asr_audio", return_value=prepared)
+    @patch("app.transcribe")
+    def test_retries_publish_only_a_corroborated_result(self, transcribe, convert, event):
+        transcribe.side_effect = ["", self.recovered, self.confirming]
+        self.assertEqual(app.transcribe_final(self.raw, self.prepared, 10, self.segment), self.recovered)
+        self.assertEqual(transcribe.call_count, 3)
+        self.assertIn("highpass=f=90", convert.call_args_list[0].args[1])
+        self.assertIn("highpass=f=185", convert.call_args_list[1].args[1])
+        self.assertEqual(event.call_args.args[1:3], ("asr_retry", "recovered"))
+
+    @patch("app.event")
+    @patch("app.convert_asr_audio", return_value=prepared)
+    @patch("app.transcribe")
+    def test_short_or_disagreeing_retry_keeps_primary_result(self, transcribe, convert, event):
+        for result, count in (("谢谢收看", 2), ("心若止水秋风夜雨江山四海风云天地乾坤琴棋书画诗词歌赋山河壮丽", 3)):
+            with self.subTest(result=result):
+                transcribe.reset_mock()
+                transcribe.side_effect = ["很重要", result] if count == 2 else ["很重要", self.recovered, result]
+                self.assertEqual(app.transcribe_final(self.raw, self.prepared, 10, self.segment), "很重要")
+                self.assertEqual(transcribe.call_count, count)
+                self.assertEqual(event.call_args.args[1:3], ("asr_retry", "kept_first"))
+
+    @patch("app.event")
+    @patch("app.convert_asr_audio", side_effect=TimeoutError)
+    @patch("app.transcribe", return_value="通过")
+    def test_conversion_failure_keeps_primary_result(self, transcribe, convert, event):
+        self.assertEqual(app.transcribe_final(self.raw, self.prepared, 10, self.segment), "通过")
+        transcribe.assert_called_once_with(self.prepared)
+        self.assertEqual(event.call_args.args[1:3], ("asr_retry", "skipped"))
+
+    @patch("app.event")
+    @patch("app.convert_asr_audio")
+    @patch("app.transcribe", return_value="")
+    def test_backlog_and_fixed_windows_skip_retry(self, transcribe, convert, event):
+        with patch.object(app.asr_queue, "empty", return_value=False):
+            self.assertEqual(app.transcribe_final(self.raw, self.prepared, 10, self.segment), "")
+        self.assertEqual(app.transcribe_final(self.raw, self.prepared, 10, None), "")
+        convert.assert_not_called()

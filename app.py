@@ -14,6 +14,7 @@ import wave
 from array import array
 from collections import deque
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -71,6 +72,10 @@ if not MIC_START_CHANNEL < ASR_MIC_CHANNEL <= MIC_START_CHANNEL + MIC_CHANNELS:
     raise ValueError("ASR_MIC_CHANNEL must be an ALSA channel number from 3 to 8")
 ASR_QUIET_PROFILE_DBFS = -49.0
 ASR_VAD_QUIET_RMS = 155  # Approximately -46.5 dBFS in signed 16-bit PCM.
+ASR_RETRY_MIN_SECONDS = 8
+ASR_RETRY_MAX_SPARSE_CHARS = 14
+ASR_RETRY_BUDGET = 14
+ASR_ARRAY_MIX = "pan=mono|c0=0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5+0.1667*c6+0.1667*c7"
 
 app = Flask(__name__)
 state = {"running": False, "session": None, "lines": [], "preview": None, "error": None,
@@ -327,6 +332,53 @@ def preview_worker():
         time.sleep(0.08)
 
 
+def transcribe_final(raw_wav, asr_wav, audio_s, segment):
+    """Check sparse results from long speech segments against two alternate filters."""
+    primary = transcribe(asr_wav)
+    if (segment is None or ASR_AUDIO_PROFILE != "enhanced" or audio_s < ASR_RETRY_MIN_SECONDS):
+        return primary
+    primary_chars = sum(character.isalnum() for character in primary)
+    if primary_chars > min(ASR_RETRY_MAX_SPARSE_CHARS, audio_s):
+        return primary
+
+    minimum_chars = max(2 * primary_chars, 2.5 * audio_s)
+    deadline = time.monotonic() + ASR_RETRY_BUDGET
+    candidates = []
+    # Use stronger leveling and vary the amount of low-frequency rejection.
+    for band, max_gain in (("highpass=f=90,lowpass=f=7600", 24),
+                           ("highpass=f=185,highpass=f=185,lowpass=f=7300", 80)):
+        if not asr_queue.empty() or not prepare_queue.empty():
+            event(raw_wav.name, "asr_retry", "skipped", reason="backlog")
+            return primary
+        try:
+            filters = f"{ASR_ARRAY_MIX},{band},dynaudnorm=f=90:g=5:m={max_gain}:r=0.065:p=0.85:b=1"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            retry_wav = convert_asr_audio(raw_wav, filters, timeout=min(2, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            candidate = transcribe(retry_wav, timeout=remaining)
+        except Exception as exc:
+            event(raw_wav.name, "asr_retry", "skipped", reason=type(exc).__name__)
+            return primary
+
+        compact = "".join(character.casefold() for character in candidate if character.isalnum())
+        if len(compact) < minimum_chars:
+            event(raw_wav.name, "asr_retry", "kept_first", reason="sparse_retry")
+            return primary
+        candidates.append((candidate, compact))
+
+    (candidate, reference), (_, confirmation) = candidates
+    agreement = SequenceMatcher(None, reference, confirmation, autojunk=False)
+    if agreement.ratio() >= 0.35 and any(match.size >= 4 for match in agreement.get_matching_blocks()):
+        event(raw_wav.name, "asr_retry", "recovered", primary_chars=primary_chars, retry_chars=len(reference))
+        return candidate
+    event(raw_wav.name, "asr_retry", "kept_first", reason="low_agreement")
+    return primary
+
+
 def upload_worker():
     """Send prepared clips to the configured transcription service."""
     while True:
@@ -340,7 +392,7 @@ def upload_worker():
         event(clip, "asr_request", "started", queue_wait_s=round(queue_wait_s, 3),
               request_bytes=request_bytes, endpoint=ASR_URL)
         try:
-            text, error = transcribe(asr_wav), None
+            text, error = transcribe_final(raw_wav, asr_wav, audio_s, segment), None
         except Exception as exc:
             text, error = None, str(exc)
         elapsed = round(time.monotonic() - started, 3)
@@ -432,9 +484,13 @@ def prepare_worker():
 
 def make_asr_audio(raw_wav, timeout=30):
     """Prepare 16 kHz mono speech for both preview and final recognition."""
-    output = raw_wav.with_name(raw_wav.stem + "-asr.wav")
     filters = (asr_audio_filter(quiet_asr_audio(raw_wav)) if ASR_AUDIO_PROFILE == "enhanced"
                else f"pan=mono|c0=c{ASR_MIC_CHANNEL - 1}")
+    return convert_asr_audio(raw_wav, filters, timeout)
+
+
+def convert_asr_audio(raw_wav, filters, timeout):
+    output = raw_wav.with_name(raw_wav.stem + "-asr.wav")
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_wav),
         "-af", filters,
@@ -462,7 +518,7 @@ def quiet_asr_audio(raw_wav):
 def asr_audio_filter(quiet=False):
     """Mix the microphones and level quiet speech locally before ASR."""
     leveling = "f=90:g=5:m=80:r=0.045:p=0.85:b=1" if quiet else "f=150:g=7:p=0.95"
-    return ("pan=mono|c0=0.1667*c2+0.1667*c3+0.1667*c4+0.1667*c5+0.1667*c6+0.1667*c7,"
+    return (f"{ASR_ARRAY_MIX},"
             "highpass=f=90,lowpass=f=7600,afftdn=nr=4:nf=-80:tn=0:tr=0:gs=3,"
             f"dynaudnorm={leveling}")
 
