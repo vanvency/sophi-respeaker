@@ -1,34 +1,50 @@
 # ASR 与 LLM 配置
 
-服务在启动时读取环境变量。pi-179 的服务通过 systemd 用户单元加载 `~/.config/sophi-respeaker/providers.env`。文件权限应为 `600`，格式为每行一个 `KEY=value`。
+服务启动时从环境变量读取配置。pi-179 通过 systemd 用户单元加载 `~/.config/sophi-respeaker/providers.env`。每行一个 `KEY=value`，权限设为 `600`。首次创建可用以下命令，已有文件直接用编辑器修改。
 
-| 变量 | 用途 | 默认值 |
-| --- | --- | --- |
-| `ASR_URL` | ASR 的完整转写接口地址，包含 `/audio/transcriptions` | 现有内网 ASR 地址 |
-| `ASR_MODEL` | ASR 模型名 | `atom` |
-| `ASR_API_KEY` | ASR Bearer 密钥 | 空 |
-| `LLM_BASE_URL` | LLM API 基础地址，通常以 `/v1` 结尾 | 空 |
-| `LLM_MODEL` | LLM 模型名 | 空 |
-| `LLM_API_KEY` | LLM Bearer 密钥 | 空 |
-| `LLM_TIMEOUT_SECONDS` | LLM 请求超时秒数 | `60` |
-
-首次接入 systemd 时，用 `systemctl --user edit sophi-respeaker` 添加以下覆盖配置。
-
-```ini
-[Service]
-EnvironmentFile=%h/.config/sophi-respeaker/providers.env
+```sh
+mkdir -p "$HOME/.config/sophi-respeaker"
+chmod 700 "$HOME/.config/sophi-respeaker"
+(umask 077; set -C; : > "$HOME/.config/sophi-respeaker/providers.env")
 ```
 
-修改配置后运行 `systemctl --user restart sophi-respeaker`。测试或手动启动时，也可以直接通过进程环境传入这些变量。
+把下面的示例值换成团队提供的实际配置。密钥由服务管理方发放。服务环境文件和完整运行环境含敏感信息。
 
-在录音台点击「生成总结」后，后端把页面当前保留的已复核文本发往配置的 `/chat/completions`。开始新录音时清空上一场的页面转写和总结。停止后，仍可继续接收同一场尚在复核的尾段；上一场迟到的复核结果不会进入新一场。手动总结最多使用这一场最新的 100 条转写。超过 24,000 个字符时，总结使用最新的 24,000 个字符。生成结果在当前页面显示。
+```ini
+ASR_URL=https://asr.example.invalid/v1/audio/transcriptions
+ASR_MODEL=atom
+ASR_API_KEY=
+LLM_BASE_URL=https://llm.example.invalid/v1
+LLM_MODEL=your-model
+LLM_API_KEY=
+RESPEAKER_DEVICE=plughw:CARD=seeed8micpio,DEV=0
+```
 
-自动总结默认开启。录音期间，设备每隔 30 秒检查最近 60 秒结束、且已复核的片段。窗口为空或与上次成功总结的内容相同时跳过请求。可在录音台右侧修改间隔和窗口（5 至 3600 秒），也可以关闭自动总结。设置全设备共享并保存在 `~/.config/sophi-respeaker/summary.json`，可用 `SUMMARY_SETTINGS_FILE` 指定其他路径。
+| 变量 | 用途 | 代码默认值 |
+| --- | --- | --- |
+| `ASR_URL` | 接收 multipart 的转写完整地址，需支持 `file`、`model` 和 JSON `text` 响应 | 内网 ASR 地址，移机时显式设置 |
+| `ASR_MODEL` · `ASR_API_KEY` | ASR 模型名 · 可选 Bearer 密钥 | `atom` · 空 |
+| `LLM_BASE_URL` | 摘要 API 基础地址，通常以 `/v1` 结尾。应用拼接 `/chat/completions` | 空 |
+| `LLM_MODEL` · `LLM_API_KEY` | 摘要模型名 · 可选 Bearer 密钥 | 空 · 空 |
+| `LLM_TIMEOUT_SECONDS` | 单次摘要请求超时秒数 | `60` |
+| `RESPEAKER_DEVICE` | ALSA 输入名。pi-179 通过环境选用 `plughw:CARD=seeed8micpio,DEV=0` | `hw:CARD=seeed8micvoicec,DEV=0` |
+| `ASR_AUDIO_PROFILE` · `ASR_MIC_CHANNEL` | `enhanced` 或 `single` · 单麦模式下的一基 ALSA 通道编号 3–8 | 未设通道时 `enhanced`，已设通道时 `single` · `5` |
+| `ASR_SEGMENT_MODE` · `ASR_PREVIEW` | `vad` 或固定块模式（可设 `fixed`） · `1` 启用 VAD 模式下的临时字幕，`0` 关闭 | `vad` · `1` |
+| `CHUNK_SECONDS` | 原始滚动 WAV 分块长度。固定块模式也用该长度做转写 | `5` |
+| `RECORDING_MAX_BYTES` | 原始 WAV 滚动保留上限，`0` 关闭滚动保存 | `2147483648` |
+| `SUMMARY_SETTINGS_FILE` | 摘要开关、间隔和窗口的设备本地设置路径 | `~/.config/sophi-respeaker/summary.json` |
+| `DIRECTION_OFFSET_DEGREES` | 安装角度偏移。逐座验证后再调整 | `0` |
+
+现役服务已有 `EnvironmentFile=%h/.config/sophi-respeaker/providers.env`。在新单元中按[设备运维](operations.md)配置同一个路径。改完环境文件后先正常停录并留档，再重启应用单元。ASR 和摘要请求从 Pi 直接访问各自 HTTP 地址，排查网络时从 Pi 侧检查。`/api/state` 只适合可信网络，它包含内部地址与会话内容。
 
 ## 会议录音转写音频
 
-`ASR_AUDIO_PROFILE=enhanced` 使用第 3–8 路六麦混音，并对人声做频带过滤、轻量降噪和音量调整。没有显式指定通道时默认启用增强。若已有 `ASR_MIC_CHANNEL` 设置，保持单麦模式，除非显式指定增强模式。用 `ASR_AUDIO_PROFILE=single` 可切换到单麦原音；`ASR_MIC_CHANNEL` 默认取第 5 路，可选第 3–8 路。临时字幕和复核共用这套转换，输出为 16 kHz、16 位单声道。原始滚动 WAV 仍保存 ALSA 返回的全部 8 路数据。上传调用已有的 ASR 接口，由独立线程执行，另一个线程接收并发布结果。当前接口在同一个 HTTP 请求里接收音频并执行云端转写。失败片段记录在日志中，原始录音按已有滚动存档规则保留。
+`enhanced` 对第 3–8 路做六麦混音、人声频带过滤、轻量降噪和音量调整。`single` 取指定的一路，便于排查阵列混音。临时字幕和正式转写共用首轮转换，输出为 16 kHz、16 位单声道。原始 WAV 保存 ALSA 返回的 8 路。
 
-pi-179 实测使用 `plughw:CARD=seeed8micpio,DEV=0`。应用请求 48 kHz / S32_LE / 8 路，检查时 PIO ALSA 硬件参数为 16 kHz / S32_LE / 8 路，插件负责采样率转换。抽样录音的低 8 位均为零，不能据此推断 ADC 的有效信噪位数。第 3–8 路有活动麦克风信号，第 1–2 路近静态。物理编号与 PCB 上的方位仍需逐麦克风实测。
+增强模式下，VAD 正式段至少 8 秒且首轮字符明显偏少时，服务尝试两种增强电平与不同低频抑制的处理。两份结果都达到长度要求且文字相互印证时才采用第一份复核。队列有积压、复核超时或结果不一致时保留首轮。额外处理限 14 秒，事件记录在 `asr_retry`。固定块、单麦和临时字幕不走二次复核流程。
 
-采集诊断报告每路 RMS、峰值和录音会话内累计到达 PCM 满刻度的样本数。ALSA 溢出发生在整个交织流，所有通道共同受影响。掉帧诊断以 ALSA 报告的溢出次数和最短持续时间为依据。普通 PCM 字节流没有序号，无法从这些指标得到精确丢帧数。
+## 摘要和会话
+
+在录音台点击「生成总结」后，后端把当前会话保留的正式转写交给 `/chat/completions`。手动总结最多使用最近 100 条正式转写，文本超过 24,000 字符时取末尾 24,000 字符。开始新录音会清空上一场的页面转写和总结。停止后，同一场尚在复核的尾段仍可完成。
+
+自动总结默认开启，每隔 30 秒检查过去 60 秒结束且已复核的语音。窗口为空，或和上次成功总结内容一致时，跳过请求。可在录音台右侧修改或关闭自动总结，间隔和窗口支持 5–3600 秒。设置全设备共享并保存在 `SUMMARY_SETTINGS_FILE`。
