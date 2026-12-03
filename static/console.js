@@ -98,9 +98,32 @@ function drawVolume(values, now) {
 
 const timeLabel = value => value ? new Date(value).toLocaleTimeString('zh-CN', {hour12: false}) : '当前';
 const turnNodes = new Map();
+const transcriptList = $('turns');
+const transcriptHeading = $('transcript-title').parentElement;
+const transcriptHint = transcriptHeading.querySelector('small');
+const jumpLatest = node('button', '跳到最新', 'secondary');
+jumpLatest.type = 'button';
+jumpLatest.hidden = true;
+transcriptHeading.append(jumpLatest);
+
+function transcriptAtBottom() {
+  return transcriptList.scrollHeight - transcriptList.clientHeight - transcriptList.scrollTop < 36;
+}
+function updateTranscriptControls() {
+  const atBottom = transcriptAtBottom();
+  jumpLatest.hidden = atBottom;
+  transcriptHint.hidden = !atBottom;
+}
+transcriptList.addEventListener('scroll', updateTranscriptControls, {passive: true});
+jumpLatest.addEventListener('click', () => {
+  transcriptList.scrollTop = transcriptList.scrollHeight;
+  transcriptList.focus({preventScroll: true});
+  updateTranscriptControls();
+});
+
 function updateTurns(s) {
-  const list = $('turns');
-  const atBottom = list.scrollHeight - list.clientHeight - list.scrollTop < 36;
+  const list = transcriptList;
+  const atBottom = transcriptAtBottom();
   const entries = s.lines.map(l => ({...l, id: l.segments[0]?.id || l.file, draft: false}));
   if (s.preview && !entries.some(l => l.id === s.preview.id)) entries.push({...s.preview, draft: true});
   if (entries.length) list.querySelector('.empty')?.remove();
@@ -126,6 +149,7 @@ function updateTurns(s) {
   }
   if (!entries.length && !list.firstChild) list.append(node('p', '正在等待可识别的语音。', 'empty'));
   if (atBottom) list.scrollTop = list.scrollHeight;
+  updateTranscriptControls();
 }
 
 const seconds = n => n == null ? '—' : `${n.toFixed(2)} s`;
