@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import dataclass
 import re
+from statistics import median
 
 FRAME_MS = 20
 ONSET = 6
@@ -14,6 +15,8 @@ HARD_LIMIT = 1000
 OVERLAP = 100
 PREVIEW_MIN_FRAMES = 50
 PREVIEW_INTERVAL_FRAMES = 60
+PAUSE_SEARCH = 300
+PAUSE_WINDOW = 7
 
 
 @dataclass(frozen=True)
@@ -30,15 +33,18 @@ class SpeechSegmenter:
         self.position = 0
         self.prefix = deque(maxlen=PREROLL + ONSET)
         self.frames = []
+        self.power = deque(maxlen=PAUSE_SEARCH)
         self.speech_run = 0
         self.silence_run = 0
         self.overlap = 0
         self.last_speech = 0
 
-    def push(self, pcm, speech):
+    def push(self, pcm, speech, power=None):
         if len(pcm) != self.frame_bytes:
             raise ValueError('expected exactly one PCM frame')
         self.position += 1
+        if power is not None:
+            self.power.append(power)
         if speech:
             self.last_speech = self.position
             self.speech_run += 1
@@ -55,6 +61,17 @@ class SpeechSegmenter:
         self.frames.append(pcm)
         if self.silence_run >= END_SILENCE:
             return self.finish()
+        if len(self.frames) == SOFT_LIMIT and len(self.power) == PAUSE_SEARCH:
+            powers = list(self.power)
+            windows = [sum(powers[index:index + PAUSE_WINDOW]) / PAUSE_WINDOW
+                       for index in range(PAUSE_SEARCH - PAUSE_WINDOW + 1)]
+            quietest = min(range(len(windows)), key=windows.__getitem__)
+            if windows[quietest] < 0.4 * median(powers):
+                end = self.position - PAUSE_SEARCH + quietest + PAUSE_WINDOW // 2
+                segment = self._segment(end)
+                self.frames = self.frames[end - segment.start:]
+                self.overlap = 0
+                return segment
         if len(self.frames) >= HARD_LIMIT or (len(self.frames) >= SOFT_LIMIT and self.silence_run >= TAIL):
             segment = self._segment(self.position)
             self.frames = self.frames[-OVERLAP:]

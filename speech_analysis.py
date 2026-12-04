@@ -22,6 +22,16 @@ def mono_s16le_16khz(raw_s32):
     return audioop.ratecv(mono16, 2, 1, INPUT_RATE, OUTPUT_RATE, None)[0]
 
 
+def frame_speech_power(raw_s32):
+    """Measure speech-band activity across the microphones before they are mixed."""
+    samples = np.frombuffer(raw_s32, dtype="<i4").reshape(-1, INPUT_CHANNELS)
+    microphones = samples[::INPUT_RATE // OUTPUT_RATE, MIC_START_CHANNEL:]
+    frames = microphones.reshape(-1, VAD_FRAME_BYTES // 2, MIC_CHANNELS).astype(np.float32)
+    # The first difference attenuates stationary low-frequency noise in the room.
+    power = np.mean(np.diff(frames, axis=1) ** 2, axis=1)
+    return np.partition(power, MIC_CHANNELS // 2, axis=1)[:, MIC_CHANNELS // 2:].mean(axis=1)
+
+
 class SpeechActivity:
     """Run WebRTC VAD on 20 ms frames and bridge normal speech gaps."""
     def __init__(self, mode=2, hangover_windows=5, quiet_rms=None):

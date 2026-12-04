@@ -1,6 +1,6 @@
 import unittest
 
-from transcription_segments import END_SILENCE, SpeechSegmenter, trim_overlap
+from transcription_segments import END_SILENCE, SOFT_LIMIT, SpeechSegmenter, trim_overlap
 
 
 class TranscriptionSegmentTests(unittest.TestCase):
@@ -45,6 +45,19 @@ class TranscriptionSegmentTests(unittest.TestCase):
         second = self.segmenter.finish()
         self.assertEqual((first.start, first.end), (0, 1000))
         self.assertEqual((second.start, second.end, second.overlap), (900, 1070, 100))
+
+    def test_quiet_cut_retains_the_following_audio_without_overlap(self):
+        parts = []
+        for index in range(SOFT_LIMIT + 10):
+            power = 0.1 if 640 <= index < 647 else 10.0
+            if part := self.segmenter.push(bytes((index % 256,)), True, power):
+                parts.append(part)
+        parts.append(self.segmenter.finish())
+        first, second = parts
+        self.assertEqual(first.end, 643)
+        self.assertEqual(second.start, first.end)
+        self.assertEqual(second.overlap, 0)
+        self.assertEqual(first.pcm + second.pcm, bytes(index % 256 for index in range(SOFT_LIMIT + 10)))
 
     def test_stop_keeps_short_speech_but_drops_isolated_noise(self):
         self.feed(1, True)

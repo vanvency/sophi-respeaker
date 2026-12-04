@@ -23,11 +23,12 @@ import numpy as np
 
 from flask import Flask, Response, jsonify, render_template, request
 from opencc import OpenCC
+from asr_enhancement import write_beamformed_audio
 from capture_diagnostics import channel_metrics, xrun_info
 from direction_processing import DirectionTracker, estimate_phase_direction
 from respeaker_io import ReSpeakerIO, direction_colors
 from recording_storage import RecordingArchive
-from speech_analysis import SpeechActivity
+from speech_analysis import SpeechActivity, frame_speech_power
 from transcription_segments import FRAME_MS, SpeechSegmenter, trim_overlap, trim_repetitive_tail
 
 ROOT = Path(__file__).resolve().parent
@@ -71,6 +72,8 @@ ASR_MIC_CHANNEL = int(os.environ.get("ASR_MIC_CHANNEL", "5"))
 if not MIC_START_CHANNEL < ASR_MIC_CHANNEL <= MIC_START_CHANNEL + MIC_CHANNELS:
     raise ValueError("ASR_MIC_CHANNEL must be an ALSA channel number from 3 to 8")
 ASR_QUIET_PROFILE_DBFS = -49.0
+ASR_MIX_LOSS_DB = 8.0
+ASR_MIN_SPEECH_BAND_POWER = 10 ** (-72 / 10)
 ASR_VAD_QUIET_RMS = 155  # Approximately -46.5 dBFS in signed 16-bit PCM.
 ASR_RETRY_MIN_SECONDS = 8
 ASR_RETRY_MAX_SPARSE_CHARS = 14
@@ -332,17 +335,54 @@ def preview_worker():
         time.sleep(0.08)
 
 
+def compact_transcript(text):
+    return "".join(character.casefold() for character in text if character.isalnum())
+
+
+def recover_sparse_beam(raw_wav, reference, minimum_chars, deadline):
+    """Accept a longer alternate beam only if it contains most of the original words."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="sophi-asr-retry-") as directory:
+            output = Path(directory) / "alternate.wav"
+            if not write_beamformed_audio(raw_wav, output, min(2, deadline - time.monotonic()),
+                                          minimum_variance=True):
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            text = transcribe(output, timeout=remaining)
+    except (OSError, subprocess.SubprocessError, ValueError, np.linalg.LinAlgError, wave.Error):
+        return None
+    candidate = compact_transcript(text)
+    if len(candidate) < minimum_chars:
+        return None
+    matches = SequenceMatcher(None, reference, candidate, autojunk=False).get_matching_blocks()
+    if sum(match.size for match in matches) >= 0.65 * len(reference) and any(match.size >= 4 for match in matches):
+        event(raw_wav.name, "asr_retry", "recovered", reason="alternate_beam",
+              primary_chars=len(reference), retry_chars=len(candidate))
+        return text
+    return None
+
+
 def transcribe_final(raw_wav, asr_wav, audio_s, segment):
     """Check sparse results from long speech segments against two alternate filters."""
     primary = transcribe(asr_wav)
     if (segment is None or ASR_AUDIO_PROFILE != "enhanced" or audio_s < ASR_RETRY_MIN_SECONDS):
         return primary
-    primary_chars = sum(character.isalnum() for character in primary)
-    if primary_chars > min(ASR_RETRY_MAX_SPARSE_CHARS, audio_s):
+    reference = compact_transcript(primary)
+    primary_chars = len(reference)
+    if primary_chars > min(35, 2.4 * audio_s):
         return primary
 
     minimum_chars = max(2 * primary_chars, 2.5 * audio_s)
     deadline = time.monotonic() + ASR_RETRY_BUDGET
+    if primary_chars >= 6 and asr_queue.empty() and prepare_queue.empty():
+        recovered = recover_sparse_beam(raw_wav, reference, minimum_chars, deadline)
+        if recovered:
+            return recovered
+    if primary_chars > min(ASR_RETRY_MAX_SPARSE_CHARS, audio_s):
+        return primary
+
     candidates = []
     # Use stronger leveling and vary the amount of low-frequency rejection.
     for band, max_gain in (("highpass=f=90,lowpass=f=7600", 24),
@@ -364,7 +404,7 @@ def transcribe_final(raw_wav, asr_wav, audio_s, segment):
             event(raw_wav.name, "asr_retry", "skipped", reason=type(exc).__name__)
             return primary
 
-        compact = "".join(character.casefold() for character in candidate if character.isalnum())
+        compact = compact_transcript(candidate)
         if len(compact) < minimum_chars:
             event(raw_wav.name, "asr_retry", "kept_first", reason="sparse_retry")
             return primary
@@ -484,8 +524,21 @@ def prepare_worker():
 
 def make_asr_audio(raw_wav, timeout=30):
     """Prepare 16 kHz mono speech for both preview and final recognition."""
-    filters = (asr_audio_filter(quiet_asr_audio(raw_wav)) if ASR_AUDIO_PROFILE == "enhanced"
-               else f"pan=mono|c0=c{ASR_MIC_CHANNEL - 1}")
+    if ASR_AUDIO_PROFILE == "enhanced":
+        output = raw_wav.with_name(raw_wav.stem + "-asr.wav")
+        try:
+            if write_beamformed_audio(raw_wav, output, timeout):
+                return output
+        except (np.linalg.LinAlgError, subprocess.SubprocessError):
+            pass
+        quiet, channel, gain_db = analyze_asr_audio(raw_wav)
+        if channel is None:
+            filters = asr_audio_filter(quiet)
+        else:
+            filters = (f"pan=mono|c0=c{channel},highpass=f=90,lowpass=f=7600,"
+                       f"volume={gain_db:.2f}dB,alimiter=limit=0.9:level=false:latency=true")
+    else:
+        filters = f"pan=mono|c0=c{ASR_MIC_CHANNEL - 1}"
     return convert_asr_audio(raw_wav, filters, timeout)
 
 
@@ -499,20 +552,47 @@ def convert_asr_audio(raw_wav, filters, timeout):
     return output
 
 
-def quiet_asr_audio(raw_wav):
-    """Classify clips by their upper frame RMS without averaging long pauses into voiced frames."""
+def analyze_asr_audio(raw_wav):
+    """Measure clip level and detect speech-band cancellation in the array mix."""
     with wave.open(str(raw_wav), "rb") as source:
         if source.getnchannels() != CHANNELS or source.getsampwidth() != SAMPLE_WIDTH:
-            return False
-        frames = source.getframerate() * FRAME_MS // 1000
+            return False, None, 0.0
+        rate = source.getframerate()
+        frames = rate * FRAME_MS // 1000
         blocks = source.getnframes() // frames
         if not blocks:
-            return False
+            return False, None, 0.0
         pcm = np.frombuffer(source.readframes(blocks * frames), dtype="<i4")
-    microphones = pcm.reshape(-1, CHANNELS)[:, MIC_START_CHANNEL:]
-    mono = microphones.mean(axis=1).reshape(blocks, frames) / PCM_FULL_SCALE
+    # Sample up to 200 windows across the clip to keep preview preparation bounded.
+    stride = (blocks + 199) // 200
+    microphones = pcm.reshape(blocks, frames, CHANNELS)[::stride, :, MIC_START_CHANNEL:]
+    microphones = microphones.astype(np.float32) / PCM_FULL_SCALE
+    mono = microphones.mean(axis=2)
     rms = np.sqrt(np.mean(mono * mono, axis=1))
-    return bool(np.quantile(rms, 0.9) < 10 ** (ASR_QUIET_PROFILE_DBFS / 20))
+    quiet = bool(np.quantile(rms, 0.9) < 10 ** (ASR_QUIET_PROFILE_DBFS / 20))
+    frequencies = np.fft.rfftfreq(frames, 1 / rate)
+    speech_band = (frequencies >= 800) & (frequencies <= 3900)
+    if len(microphones) < 12 or not speech_band.any():
+        return quiet, None, 0.0
+
+    window = np.hanning(frames).astype(np.float32)
+    spectrum = np.fft.rfft(microphones * window[None, :, None], axis=1)[:, speech_band]
+    scale = 2 / (frames * np.sum(window * window))
+    channel_power = scale * np.sum(np.abs(spectrum) ** 2, axis=1)
+    mix_power = scale * np.sum(np.abs(spectrum.mean(axis=2)) ** 2, axis=1)
+    low, high = np.quantile(channel_power, [0.2, 0.9], axis=0)
+    speech_power = high - low
+    best = int(np.argmax(speech_power))
+    mix_low, mix_high = np.quantile(mix_power, [0.2, 0.9])
+    # Require both a varying signal on the selected mic and substantial loss in the mix.
+    if (speech_power[best] < ASR_MIN_SPEECH_BAND_POWER or high[best] < 4 * low[best]
+            or speech_power[best] < (mix_high - mix_low) * 10 ** (ASR_MIX_LOSS_DB / 10)):
+        return quiet, None, 0.0
+
+    channel_rms = np.sqrt(np.mean(microphones[:, :, best] ** 2, axis=1))
+    level_db = 20 * math.log10(float(np.quantile(channel_rms, 0.9)))
+    gain_db = min(24.0, max(0.0, -18.0 - level_db))
+    return quiet, MIC_START_CHANNEL + best, gain_db
 
 
 def asr_audio_filter(quiet=False):
@@ -699,9 +779,11 @@ def capture_loop(session):
                 if length:
                     batch = bytes(vad_pending[:length])
                     del vad_pending[:length]
-                    for index, speech in enumerate(detector.classify_frames(batch)):
+                    flags = detector.classify_frames(batch)
+                    powers = frame_speech_power(batch) if ASR_AUDIO_PROFILE == "enhanced" else [None] * len(flags)
+                    for index, (speech, power) in enumerate(zip(flags, powers)):
                         offset = index * VAD_RAW_BYTES
-                        segment = segmenter.push(batch[offset:offset + VAD_RAW_BYTES], speech)
+                        segment = segmenter.push(batch[offset:offset + VAD_RAW_BYTES], speech, power)
                         if segment:
                             submit_segment(segment, session, stream_started, direction)
                     if ASR_PREVIEW_ENABLED and (draft := segmenter.preview(last_preview_end)):
