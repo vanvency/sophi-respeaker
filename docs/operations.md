@@ -103,7 +103,7 @@ PIO 和 codec 驱动位于项目仓库之外。pi-179 上保留了源码副本 `
 4. 运行 `systemctl --user restart sophi-respeaker`。确认 `/api/state` 可以读到，重新开始试录并停止一遍。核对正式转写、手动总结、麦克风电平、队列、失败计数和原始 WAV。如果自动摘要在使用中，还要验证完整一个配置窗口。
 5. 线上回归时保留现场状态，优先对问题提交做 `git revert` 并按同一路径发布。紧急切回已验证代码时，可以在工作区无未提交改动、录音已保存后执行 `git switch --detach <已验证提交>`，再重启验证。记录临时运行版本，之后回到 `master`。无需改写远端历史。
 
-`recordings/rolling/` 按容量滚动保存原始 8 路 WAV，默认上限 2 GiB。`recordings/spool/` 是待转写片段和临时单声道文件，处理完会清理。`recordings/` 下另存的快照、实验副本由操作者管理，滚动容量不计算它们。`test-data/` 有本地录音和模型，当前未纳入 Git。交接时按权限单独备份必要数据，避免 `git add .` 或清理未跟踪文件时误处理。这些数据和服务环境文件都无需进源码仓库。
+`recordings/rolling/` 按容量滚动保存原始 8 路 WAV，默认上限 2 GiB。`recordings/spool/` 是待转写片段和临时单声道文件，处理完会清理。`recordings/` 下另存的快照、实验副本由操作者管理，滚动容量不计算它们。`test-data/` 保存本地评测音频与标注，模型另存于 `~/.local/share/sophi-respeaker/algorithm-lab-assets/`。交接时按设备数据权限单独备份必要数据。[ASR 评测文件规范](asr-dataset.md)
 
 ## 按症状排查
 

@@ -1,6 +1,10 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from algorithm_lab import diarization_error, edits, normalized
+from benchmark_asr import load_cases, totals
 
 
 class BenchmarkScoringTests(unittest.TestCase):
@@ -17,6 +21,30 @@ class BenchmarkScoringTests(unittest.TestCase):
         self.assertAlmostEqual(result["der"], .25)
         self.assertAlmostEqual(result["miss_seconds"], .5)
         self.assertAlmostEqual(result["confusion_seconds"], 0)
+
+    def test_manifest_does_not_treat_overlapping_meeting_turns_as_separate_clips(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "meeting.wav").touch()
+            (root / "meeting.gt.json").write_text(json.dumps({
+                "annotation": "published", "source": "fixture",
+                "segments": [{"start": 0, "end": 2, "text": "你好"},
+                             {"start": 1, "end": 3, "text": "大家好"}],
+            }), encoding="utf-8")
+            entry = {"id": "meeting", "group": "example", "audio": "meeting.wav",
+                     "reference": "meeting.gt.json", "input": "mix"}
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(json.dumps(entry), encoding="utf-8")
+            self.assertEqual(len(load_cases(manifest)), 1)
+            manifest.write_text(json.dumps({**entry, "input": "clips"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-overlapping"):
+                load_cases(manifest)
+
+    def test_overall_accuracy_is_weighted_by_reference_characters(self):
+        result = totals([{"edits": 1, "reference_characters": 2},
+                         {"edits": 2, "reference_characters": 18}])
+        self.assertEqual(result["cer"], 0.15)
+        self.assertEqual(result["character_accuracy"], 0.85)
 
 
 if __name__ == "__main__":

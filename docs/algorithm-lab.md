@@ -2,13 +2,13 @@
 
 在 `/workspace/sophi-respeaker` 的项目根目录运行 `algorithm_lab.py`。它读取样本文件，不占用麦克风，也不会更改录音台的配置。各模型按需加载，线上服务不依赖这些实验工具。
 
-普通话样本目录为 `test-data/public-asr-zh/fleurs-cmn_hans_cn-test`。每组使用同名 WAV 与 TXT。固定相同的目录和 `--limit` 会选中相同的样本。FLEURS 是读稿语料，要单独用有人工参考的会议室录音评估远场和抢话。用户视频目录里的自动转写不能当作人工 GT。
+普通话样本目录为 `test-data/public-asr-zh/fleurs-cmn_hans_cn-test`。每组使用同名 WAV 与 GT JSON。固定相同的目录和 `--limit` 会选中相同的样本。FLEURS 是读稿语料，现场远场和抢话需要单独评估。[全量评测文件规范](asr-dataset.md)
 
 ```sh
 cd /workspace/sophi-respeaker
 py="$HOME/.local/share/sophi-respeaker/venv/bin/python"
 data=test-data/public-asr-zh/fleurs-cmn_hans_cn-test
-assets=test-data/algorithm-lab-assets
+assets="$HOME/.local/share/sophi-respeaker/algorithm-lab-assets"
 
 "$py" algorithm_lab.py asr "$data" --engine cloud --limit 6
 "$py" algorithm_lab.py asr "$data" --engine cloud --limit 6 --noise white --snr-db 0 --denoise afftdn
@@ -52,7 +52,7 @@ llama-server -m /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf --host 127.0.0.1 --po
 
 ## Pi 5 首轮实测
 
-这批 JSON 保存在 Pi 的 `test-data/algorithm-lab/`。报告中的模型和样本文件保留在设备上。
+这批历史 JSON 归档在 Pi 的 `recordings/asr-dataset-legacy.*/algorithm-lab/`。算法试例保留在 `test-data/algorithm-lab/`。
 
 | 对照 | 结果 |
 | --- | --- |
@@ -74,11 +74,11 @@ SenseVoice INT8 和本地 Qwen2.5-1.5B 的权重未完整下载，记录为待�
 ## 房间回录怎么复测
 
 1. 固定麦克风、扬声器位置、播放音量和录音增益。保留播放音源、完整的 8 路原始 WAV、网页的 `/api/state` 快照、播放轮次与使用的代码提交。滚动录音到期会淘汰，需要在试验后及时留档。
-2. 给同一段原始音源建参考。可按 `[分:秒] 文本` 存可读稿，同时用 JSON 的 `segments[]` 提供每段 `start`、`end` 和 `text`，时间单位为秒。自动服务生成的初稿需标明来源，人工听校后再作为人工标注。一般语音 ASR 实验使用同名的 WAV 和纯文本 TXT，和这套带时间戳的对照格式不同。
+2. 给原始音源建同名 GT JSON，按 `segments[]` 提供每段 `start`、`end` 和 `text`，时间单位为秒，并记录标注来源。[ASR 评测文件规范](asr-dataset.md)
 3. 先用能量包络或声学相关性把实录与播放源对齐，排除录音缺口和跨轮片段。先把原音直送当前 ASR，再用同样的源时间范围比较实录的处理方法。这样可以把采集条件造成的差距与候选处理的差异分开。结果需记下采样数、参考字符数、CER、实际请求数和延迟。
 4. 复核线上切分时，用快照的 `audio_end` 和样本范围回放正式片段。单独看整轮效果、静音误识别、多人重叠和异常长的幻觉文本。候选参数用不同录音轮次或不同语料再验证。
 
-现役设备的回放样本在 `/workspace/sophi-respeaker/test-data/`。`wang-wenbo-ai-transformation-40612266499.mp3` 的 `.gt.json` 保存时间边界，`.txt` 保存后续修订的自动参考文本，`.live-ab-20261203.json` 保存本轮统计。较早的 `-room-capture.wav` 是另一份录音，做对照前应重新确认是否与参考音源对齐。详细的本轮私有回放与状态快照在 `recordings/.ab-current.uZtbBc/`，只有拿到这些数据的维护人员才能精确复盘。保留或移交时按设备数据权限处理。
+现役回放样本 `wang-wenbo-ai-transformation-40612266499.mp3` 的同名 GT JSON 同时保存时间轴和修订过的自动参考文本。对应的完整六麦实录在 `test-data/local/`。较早的 `-room-capture.wav` 和统计 JSON 已归档到 `recordings/asr-dataset-legacy.*/`，那份录音需重新确认对齐。详细的早期实录与状态快照在 `recordings/.ab-current.uZtbBc/`。
 
 | 2026-12-03 实录对照 | 结果 |
 | --- | --- |

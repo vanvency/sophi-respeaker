@@ -40,10 +40,15 @@ def save_wav(path, samples, rate=RATE):
 
 
 def pairs(directory, limit):
-    examples = [(path, path.with_suffix(".txt")) for path in sorted(directory.glob("*.wav"))
-                if path.with_suffix(".txt").is_file()]
+    examples = []
+    for path in sorted(directory.glob("*.wav")):
+        for suffix in (".gt.json", ".txt"):
+            reference = path.with_suffix(suffix)
+            if reference.is_file():
+                examples.append((path, reference))
+                break
     if not examples:
-        raise ValueError("expected WAV/TXT pairs with the same basename")
+        raise ValueError("expected WAV and GT JSON or TXT pairs with the same basename")
     indices = np.linspace(0, len(examples) - 1, min(len(examples), limit), dtype=int)
     return [examples[index] for index in indices]
 
@@ -51,6 +56,13 @@ def pairs(directory, limit):
 def normalized(text):
     return "".join(c for c in unicodedata.normalize("NFKC", CONVERT.convert(text)).casefold()
                    if c.isalnum())
+
+
+def reference_text(path):
+    content = path.read_text(encoding="utf-8")
+    if path.name.endswith(".gt.json"):
+        return "\n".join(segment["text"] for segment in json.loads(content)["segments"])
+    return content
 
 
 def edits(reference, hypothesis):
@@ -165,17 +177,18 @@ def benchmark_asr(args):
             samples = asr_input(source, temp, args, rng)
             save_wav(wav_path, samples)
             frontend_seconds = time.perf_counter() - frontend_start
-            reference = normalized(transcript.read_text(encoding="utf-8"))
+            reference = reference_text(transcript).strip()
+            expected = normalized(reference)
             started = time.perf_counter()
             hypothesis = engine(wav_path)
             elapsed = time.perf_counter() - started
             output = normalized(hypothesis)
-            row = {"sample": source.stem, "reference_characters": len(reference),
-                   "edits": edits(reference, output), "empty": not output,
+            row = {"sample": source.stem, "reference_characters": len(expected),
+                   "edits": edits(expected, output), "empty": not output,
                    "audio_seconds": len(samples) / RATE, "frontend_seconds": frontend_seconds,
                    "elapsed_seconds": elapsed}
             if args.show_text:
-                row.update(reference=transcript.read_text(encoding="utf-8").strip(), hypothesis=hypothesis)
+                row.update(reference=reference, hypothesis=hypothesis)
             rows.append(row)
     total_chars = sum(row["reference_characters"] for row in rows)
     if not total_chars:
